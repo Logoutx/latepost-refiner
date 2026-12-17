@@ -925,13 +925,14 @@ test('runJob preserves models override and run.json records the complete effecti
     __engine: cleanEngine(),
     files: [{ name: '甲.md', base64: src64 }, { name: '乙.md', base64: src64 }],
     topic: '模型契约', date: '2026-07', outputDir, scope: ['refine'], verifyDepth: 'none',
-    models: { refine: 'deepseek-v4-flash', repair: 'deepseek-v4-pro' },
+    models: { refine: 'deepseek-flash', repair: 'deepseek-v4-pro', dedup: 'deepseek-v4-flash' },
   })
   const manifest = JSON.parse(fs.readFileSync(result.manifestPath, 'utf8'))
-  assert.equal(manifest.config.models.refine, 'deepseek-v4-flash')
+  assert.equal(manifest.config.models.refine, 'deepseek-flash')
   assert.equal(manifest.config.models.repair, 'deepseek-v4-pro')
-  assert.equal(manifest.config.models.scout, 'deepseek-v4-flash', 'defaults are expanded, not silently absent')
-  assert.deepEqual(manifest.config.modelOverrides, { refine: 'deepseek-v4-flash', repair: 'deepseek-v4-pro' })
+  assert.equal(manifest.config.models.dedup, 'deepseek-flash', 'legacy deepseek-v4-flash alias normalizes to deepseek-flash')
+  assert.equal(manifest.config.models.scout, 'deepseek-flash', 'defaults are expanded, not silently absent')
+  assert.deepEqual(manifest.config.modelOverrides, { refine: 'deepseek-flash', repair: 'deepseek-v4-pro', dedup: 'deepseek-v4-flash' })
 })
 
 // §1 + §4 through runJob: canonicalOverrides reach the pipeline (glossary carries 〔用户钦定〕) and an explicit

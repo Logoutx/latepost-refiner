@@ -16,6 +16,7 @@
     "build/",
     "claude-code-skill/",
     "codex-skill/",
+    "gemini-skill/",
     "core/",
     "docs/",
     "engines/",
@@ -25,7 +26,8 @@
   ],
   "exports": {
     "./core": "./core/pipeline.js",
-    "./engine": "./engines/deepseek.js"
+    "./engine": "./engines/deepseek.js",
+    "./gemini": "./engines/gemini.js"
   },
   "scripts": {
     "pretest": "node build/sync-skills.mjs --check",
@@ -42,6 +44,7 @@
     "eval:produce": "node eval/produce.mjs"
   },
   "dependencies": {
+    "@google/genai": "^3.9.0",
     "mammoth": "^1.12.0",
     "openai": "^6.44.0",
     "p-limit": "^7.3.0"

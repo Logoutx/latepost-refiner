@@ -54,8 +54,8 @@ const SIMPLE_SCHEMA = {
 
 test('DeepSeek constants are fixed: endpoint, flash/pro model split, faithful-refine budgets', () => {
   assert.equal(DEEPSEEK_BASE_URL, 'https://api.deepseek.com')
-  assert.deepEqual(DEEPSEEK_MODELS, { haiku: 'deepseek-v4-flash', sonnet: 'deepseek-v4-flash', opus: 'deepseek-v4-pro' })
-  assert.deepEqual(REFINE_CHAR_BUDGET, { 'deepseek-v4-pro': 10000, 'deepseek-v4-flash': 18000 })
+  assert.deepEqual(DEEPSEEK_MODELS, { haiku: 'deepseek-flash', sonnet: 'deepseek-flash', opus: 'deepseek-v4-pro' })
+  assert.deepEqual(REFINE_CHAR_BUDGET, { 'deepseek-v4-pro': 10000, 'deepseek-flash': 18000 })
 })
 
 test('SOURCE_PROTECTION_NOTE surfaces the PRC-operator caveat', () => {
@@ -67,8 +67,9 @@ test('SOURCE_PROTECTION_NOTE surfaces the PRC-operator caveat', () => {
 test('engine.refineBudget resolves the fixed tier→model map to its faithful-refine budget', () => {
   const engine = makeDeepSeekEngine({ client: {}, concurrency: 1 })
   assert.deepEqual(engine.refineBudget('opus'), { model: 'deepseek-v4-pro', budget: 10000 }, 'the writing/opus tier → v4-pro budget')
-  assert.deepEqual(engine.refineBudget('sonnet'), { model: 'deepseek-v4-flash', budget: 18000 })
-  assert.deepEqual(engine.refineBudget('haiku'), { model: 'deepseek-v4-flash', budget: 18000 })
+  assert.deepEqual(engine.refineBudget('sonnet'), { model: 'deepseek-flash', budget: 18000 })
+  assert.deepEqual(engine.refineBudget('haiku'), { model: 'deepseek-flash', budget: 18000 })
+  assert.deepEqual(engine.refineBudget('deepseek-v4-flash'), { model: 'deepseek-flash', budget: 18000 }, 'legacy flash alias resolves to deepseek-flash')
   assert.deepEqual(engine.refineBudget('deepseek-v4-pro'), { model: 'deepseek-v4-pro', budget: 10000 }, 'a raw model id resolves too')
   assert.equal(engine.refineBudget('deepseek-chat'), undefined, 'a model with no declared budget → undefined')
 })
@@ -89,7 +90,7 @@ test('tier words resolve to the fixed DeepSeek model ids on the wire', async () 
   assert.equal(client.calls[0].model, 'deepseek-v4-pro', 'opus → v4-pro')
 
   await engine.agent('p', { model: 'haiku', schema: SIMPLE_SCHEMA, label: 'scout:file' })
-  assert.equal(client.calls[1].model, 'deepseek-v4-flash', 'haiku → v4-flash')
+  assert.equal(client.calls[1].model, 'deepseek-flash', 'haiku → deepseek-flash')
 })
 
 test('schema agents return structured_output tool arguments directly', async () => {
@@ -101,7 +102,7 @@ test('schema agents return structured_output tool arguments directly', async () 
   const result = await engine.agent('prompt', { model: 'haiku', schema: SIMPLE_SCHEMA, label: 'scout:file' })
 
   assert.deepEqual(result, { ok: true })
-  assert.equal(client.calls[0].model, 'deepseek-v4-flash')
+  assert.equal(client.calls[0].model, 'deepseek-flash')
   assert.equal(client.calls[0].max_tokens, 16000)
   assert.equal('max_completion_tokens' in client.calls[0], false, 'DeepSeek uses max_tokens')
   assert.deepEqual(toolNames(client.calls[0]).sort(), ['Concat', 'Edit', 'Read', 'Write', 'structured_output'].sort())

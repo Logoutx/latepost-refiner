@@ -57,7 +57,8 @@ test('Tavily failure falls back to Serper once and caches the successful query r
   assert.deepEqual(rt.telemetry(), {
     searchCalls: 2, searchAttempts: 2, searchBilled: 1, searchCacheHits: 1, searchBudgetRejected: 0, searchFailures: 0,
     fetchCalls: 0, fetchCacheHits: 0, fetchJinaAttempts: 0, fetchJinaSuccess: 0, fetchJinaTokens: 0,
-    fetchJinaUsageMissing: 0, fetchLocalAttempts: 0, fetchLocalSuccess: 0, fetchFailures: 0,
+    fetchJinaUsageMissing: 0, fetchDeepSeekAttempts: 0, fetchDeepSeekSuccess: 0,
+    fetchLocalAttempts: 0, fetchLocalSuccess: 0, fetchFailures: 0,
   })
 })
 
@@ -223,6 +224,8 @@ test('Jina HTTP-200 wrapper for an origin error falls back instead of becoming m
     fetchJinaSuccess: 0,
     fetchJinaTokens: 77,
     fetchJinaUsageMissing: 0,
+    fetchDeepSeekAttempts: 0,
+    fetchDeepSeekSuccess: 0,
     fetchLocalAttempts: 1,
     fetchLocalSuccess: 1,
     fetchFailures: 0,
@@ -313,4 +316,114 @@ test('SSRF guards reject credentials, local names, private/reserved literals, an
   assert.match(await rt.fetch('https://evil.example/a'), /DNS|公网/)
   assert.equal(dohCalls, 0, 'only Clash 198.18/15 may use DoH; ordinary private DNS stays blocked')
   assert.equal(rt.telemetry().fetchJinaAttempts, 0, 'private DNS is rejected before Jina can launder it')
+})
+
+test('DeepSeek Search API serves as zero-extra-key default, prefers summary, skips billing on empty results, and retries 408/429', async () => {
+  const calls = []
+  let attempt = 0
+  const rt = makeWebRuntime({
+    deepseekApiKey: 'ds-secret',
+    searchK: 4,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      const body = JSON.parse(init.body)
+      if (body.query === '空结果') return response({ json: { results: [] } })
+      attempt += 1
+      if (attempt === 1) return response({ status: 408 })
+      return response({
+        json: {
+          results: [
+            { title: '公司公告', url: 'https://example.com/news#top', snippet: '短摘要', summary: '面向模型的完整摘要', rerank_score: 2.6, authority: 3 },
+          ],
+        },
+      })
+    },
+  })
+  const out = await rt.search('示例公司')
+  assert.match(out, /面向模型的完整摘要/)
+  assert.equal(calls[0].url, 'https://api.deepseek.com/v1/tools/search')
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer ds-secret')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { query: '示例公司', count: 4 })
+  assert.deepEqual(rt.allowedUrls(), ['https://example.com/news'])
+  assert.equal(rt.telemetry().searchAttempts, 2)
+  assert.equal(rt.telemetry().searchBilled, 1)
+
+  assert.equal(await rt.search('空结果'), '无结果')
+  assert.equal(await rt.search(' 空结果 '), '无结果')
+  assert.equal(rt.telemetry().searchBilled, 1, 'empty DeepSeek Search results are not billed')
+  assert.equal(rt.telemetry().searchCacheHits, 1)
+})
+
+test('Search fallback chain runs Tavily → Serper → DeepSeek Search', async () => {
+  const urls = [], logs = []
+  const rt = makeWebRuntime({
+    tavilyApiKey: 't',
+    searchApiKey: 's',
+    deepseekApiKey: 'd',
+    onLog: (line) => logs.push(line),
+    fetchImpl: async (url) => {
+      urls.push(url)
+      if (url.includes('tavily')) return response({ status: 401 })
+      if (url.includes('serper')) return response({ status: 403 })
+      return response({ json: { results: [{ title: 'DS 兜底', url: 'https://example.com/ds', snippet: '命中' }] } })
+    },
+  })
+  assert.match(await rt.search('兜底'), /DS 兜底/)
+  assert.deepEqual(urls, [
+    'https://api.tavily.com/search',
+    'https://google.serper.dev/search',
+    'https://api.deepseek.com/v1/tools/search',
+  ])
+  assert.deepEqual(logs, [
+    '搜索后备：Tavily 失败，改用 Serper',
+    '搜索后备：Serper 失败，改用 DeepSeek Search',
+  ])
+})
+
+test('DeepSeek Fetch API is preferred when readerApiKey is absent, falls back to Jina, yields to explicit Jina key, and obeys SSRF', async () => {
+  const calls = []
+  const rt = makeWebRuntime({
+    deepseekApiKey: 'ds-secret',
+    searchFn: async () => [{ title: 'A', url: 'https://example.com/doc', snippet: 's' }],
+    dnsLookup: publicDns,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init })
+      return response({ json: { title: '文档标题', content: '第一段正文' } })
+    },
+  })
+  await rt.search('q')
+  const fetched = await rt.fetch('https://example.com/doc')
+  assert.match(fetched, /不可信网页内容/)
+  assert.match(fetched, /# 文档标题\n\n第一段正文/)
+  assert.equal(calls[0].url, 'https://api.deepseek.com/v1/tools/fetch')
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer ds-secret')
+  assert.equal(rt.telemetry().fetchDeepSeekAttempts, 1)
+  assert.equal(rt.telemetry().fetchDeepSeekSuccess, 1)
+  assert.equal(rt.telemetry().fetchJinaAttempts, 0)
+
+  const order = []
+  const explicitJina = makeWebRuntime({
+    deepseekApiKey: 'ds-secret',
+    readerApiKey: 'jina-secret',
+    searchFn: async () => [{ title: 'A', url: 'https://example.com/doc', snippet: 's' }],
+    dnsLookup: publicDns,
+    fetchImpl: async (url) => {
+      order.push(url)
+      if (url.startsWith('https://r.jina.ai/')) return response({ status: 503 })
+      return response({ json: { title: '', content: '# 已有标题\n正文' } })
+    },
+  })
+  await explicitJina.search('q')
+  assert.match(await explicitJina.fetch('https://example.com/doc'), /# 已有标题/)
+  assert.deepEqual(order, ['https://r.jina.ai/https://example.com/doc', 'https://api.deepseek.com/v1/tools/fetch'])
+
+  const ssrf = makeWebRuntime({
+    deepseekApiKey: 'ds-secret',
+    searchFn: async () => [{ title: 'bad', url: 'https://evil.example/a', snippet: '' }],
+    dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    fetchImpl: async () => { throw new Error('DeepSeek Fetch must not run on private DNS') },
+  })
+  await ssrf.search('q')
+  assert.match(await ssrf.fetch('https://evil.example/a'), /DNS|公网/)
+  assert.equal(ssrf.telemetry().fetchDeepSeekAttempts, 0)
 })

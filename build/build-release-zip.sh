@@ -3,7 +3,8 @@
 #
 #   latepost-refiner-claude-skill.zip    latepost-refiner/  → drag into ~/.claude/skills/
 #   latepost-refiner-codex-skill.zip     latepost-refiner/  → drag into the Codex skills dir
-#   latepost-refiner-deepseek-mac.zip    LatePost-Refiner DeepSeek/ → unzip & double-click 启动.command
+#   latepost-refiner-gemini-skill.zip    latepost-refiner/  → drag into ~/.gemini/skills/ (Gemini CLI) or ~/.gemini/config/skills/ (Antigravity)
+#   latepost-refiner-deepseek-mac.zip    LatePost-Refiner Mac App (Gemini + DeepSeek) → unzip & double-click 启动.command
 #                                        (no Node, no Homebrew: two Bun-compiled binaries, arm64 + x64,
 #                                         the launcher picks by `uname -m`)
 #
@@ -30,6 +31,11 @@ mkdir -p "$TMP/codex"
 cp -R "$ROOT/codex-skill/latepost-refiner" "$TMP/codex/latepost-refiner"
 ( cd "$TMP/codex" && rm -f "$OUT/latepost-refiner-codex-skill.zip" && zip -rq "$OUT/latepost-refiner-codex-skill.zip" latepost-refiner/ )
 
+# 2b) Gemini CLI / Antigravity Skill
+mkdir -p "$TMP/gemini"
+cp -R "$ROOT/gemini-skill/latepost-refiner" "$TMP/gemini/latepost-refiner"
+( cd "$TMP/gemini" && rm -f "$OUT/latepost-refiner-gemini-skill.zip" && zip -rq "$OUT/latepost-refiner-gemini-skill.zip" latepost-refiner/ )
+
 # 3) DeepSeek Edition — unzip-and-run mac app: both arch binaries + a double-click launcher
 DS="$TMP/LatePost-Refiner DeepSeek"
 mkdir -p "$DS"
@@ -54,15 +60,15 @@ EOF
 chmod +x "$DS/启动.command"
 
 cat > "$DS/README.md" <<'EOF'
-# LatePost-Refiner · DeepSeek 版（Mac 免安装）
+# LatePost-Refiner · 本地网页版（Gemini / DeepSeek，Mac 免安装）
 
 1. 右键点 `启动.command` → 打开（只有第一次需要右键；之后双击即可）。
-2. 浏览器会自动打开本地页面；DeepSeek / Serper / Jina Reader 的 API key 直接填在网页里，只在内存、不落盘（Jina 可留空）。
+2. 浏览器会自动打开本地页面；可在顶部选择 **Gemini**（填 `GEMINI_API_KEY`，内置 Google Search Grounding 无需 Tavily，并支持 PDF/音频直读）或 **DeepSeek**（填 `DEEPSEEK_API_KEY` 与可选 Tavily/Serper/Jina Key）。密钥只在内存、不落盘。
 3. 用完关掉那个终端窗口就停了。
 
 - 不用装 Node、不用装 Homebrew；Apple Silicon 和 Intel 芯片都能用（启动器自动挑）。
-- .txt / .md / .srt / .docx 开箱即用；.pdf 等更多格式想自动转换，先跑一次 `安装转换器`（可选，见项目主页说明）。
-- 信源提示：DeepSeek 由中国境内公司运营，转录全文会传输至其服务器处理（含内容审查）；涉敏感话题或需保护信源的访谈请改用 Claude / Codex 技能版。
+- .txt / .md / .srt / .docx 开箱即用；选择 Gemini 时，.pdf 与 .mp3/.m4a/.wav 音频也无需额外转换器即可直读。
+- 信源提示：Gemini Paid Tier 承诺不用于训练且无境内审查（免费档数据可能用于产品改进）；DeepSeek 由中国境内公司运营（含内容审查），涉敏感访谈请慎用。
 
 项目主页：https://github.com/Logoutx/latepost-refiner
 EOF

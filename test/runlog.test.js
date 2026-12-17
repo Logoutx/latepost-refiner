@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { buildRunLogEntry, estimateCost, appendRunLog } from '../universal/runlog.js'
+import { buildRunLogEntry, estimateCost, appendRunLog, isDeepSeekPeakHour } from '../universal/runlog.js'
 import { runJob } from '../universal/jobs.js'
 
 function tmpdir() {
@@ -26,7 +26,7 @@ test('buildRunLogEntry: shape from a fake result (all fields, worked-example cos
     outputDir: '/out/虚构示例项目',
   }
   // Real production shape (DEEPSEEK_MODELS): haiku/sonnet on flash, opus on pro — a mixed-tier map.
-  const models = { haiku: 'deepseek-v4-flash', sonnet: 'deepseek-v4-flash', opus: 'deepseek-v4-pro' }
+  const models = { haiku: 'deepseek-flash', sonnet: 'deepseek-flash', opus: 'deepseek-v4-pro' }
 
   const entry = buildRunLogEntry({ params, result, provider: 'deepseek', models })
 
@@ -39,33 +39,46 @@ test('buildRunLogEntry: shape from a fake result (all fields, worked-example cos
   assert.equal(entry.files, 2)
   assert.equal(entry.durationMs, 732000)
   assert.equal(entry.durationMin, 12.2)
-  // usage is re-shaped to exactly these 5 fields — engine's `failed` counter is not part of the log entry
+  // usage is re-shaped to exactly these 6 fields — engine's `failed` counter is not part of the log entry
   assert.deepEqual(entry.usage, { input: 1000, output: 500, cacheRead: 200, cacheWrite: 100, agents: 9, byModel: {} })
-  // fresh = 1000-200 = 800; cheaper (flash) for input, writing-tier (pro) for output:
-  // (800*0.14 + 200*0.0028 + 500*0.87) / 1e6 = (112 + 0.56 + 435) / 1e6 = 0.000548
-  assert.deepEqual(entry.estCost, { value: 0.000548, currency: 'USD', note: 'mixed-tier approximation' })
+  // 2026-07-08T10:00Z is off-peak boundary; fresh = 800; flash input (0.15/0.003), pro output (1.98):
+  // (800*0.15 + 200*0.003 + 500*1.98) / 1e6 = (120 + 0.6 + 990) / 1e6 = 0.001111
+  assert.deepEqual(entry.estCost, { value: 0.001111, currency: 'USD', note: 'mixed-tier approximation' })
   assert.equal(entry.searchProvider, null)
   assert.deepEqual(entry.searchEstCost, { value: 0, currency: 'USD', note: 'No search provider configured' })
   assert.deepEqual(entry.readerEstCost, { value: 0, currency: 'USD', note: 'Jina Reader estimate: $50 / 1B tokens' })
-  assert.deepEqual(entry.totalEstCost, { value: 0.000548, currency: 'USD', note: 'mixed-tier approximation' })
+  assert.deepEqual(entry.totalEstCost, { value: 0.001111, currency: 'USD', note: 'mixed-tier approximation' })
   assert.equal(entry.auditStatus, 'ok')
   assert.equal(entry.outputDir, '/out/虚构示例项目')
 })
 
 test('buildRunLogEntry separates DeepSeek, Tavily, and Jina estimated costs', () => {
-  const models = { haiku: 'deepseek-v4-flash', sonnet: 'deepseek-v4-flash', opus: 'deepseek-v4-pro' }
+  const models = { haiku: 'deepseek-flash', sonnet: 'deepseek-flash', opus: 'deepseek-v4-pro' }
   const result = { usage: { input: 1000, output: 500 }, durationMs: 1 }
   const webTelemetry = { searchBilled: 7, fetchJinaTokens: 608025, fetchJinaUsageMissing: 0 }
   const entry = buildRunLogEntry({ params: {}, result, provider: 'deepseek', models, webTelemetry, searchProvider: 'tavily' })
-  assert.equal(entry.estCost.value, 0.000575)
+  assert.equal(entry.estCost.value, 0.00114)
   assert.equal(entry.searchProvider, 'tavily')
   assert.deepEqual(entry.searchEstCost, { value: 0.056, currency: 'USD', note: 'Tavily Basic list price: $0.008 / search' })
   assert.deepEqual(entry.readerEstCost, { value: 0.03040125, currency: 'USD', note: 'Jina Reader estimate: $50 / 1B tokens' })
-  assert.equal(entry.totalEstCost.value, 0.08697625)
+  assert.equal(entry.totalEstCost.value, 0.08754125)
   assert.deepEqual(entry.webTelemetry, webTelemetry)
 
   const serper = buildRunLogEntry({ result: {}, webTelemetry: { searchBilled: 7 }, searchProvider: 'serper' })
   assert.deepEqual(serper.searchEstCost, { value: 0.007, currency: 'USD', note: 'Serper list price: $1 / 1,000 searches' })
+
+  const dsTools = buildRunLogEntry({
+    result: {},
+    webTelemetry: { searchBilled: 10, fetchDeepSeekSuccess: 4, fetchJinaTokens: 0, fetchJinaUsageMissing: 0 },
+    mediaTelemetry: { ocrCalls: 1, ocrPages: 10, asrCalls: 2, asrDurationMs: 180000, asrBilledSeconds: 180 },
+    searchProvider: 'deepseek-search',
+  })
+  assert.equal(dsTools.searchProvider, 'deepseek-search')
+  assert.deepEqual(dsTools.searchEstCost, { value: 0.0075, currency: 'USD', note: 'DeepSeek Search API: $0.75 / 1,000 successful searches' })
+  assert.equal(dsTools.readerEstCost.value, 0.003)
+  assert.match(dsTools.readerEstCost.note, /DeepSeek Fetch API/)
+  assert.equal(dsTools.mediaEstCost.value, 0.00805)
+  assert.equal(dsTools.totalEstCost.value, 0.01855)
 })
 
 test('buildRunLogEntry: auditStatus is "unavailable" when result.audit is absent, "fail" when audit failed', () => {
@@ -86,42 +99,54 @@ test('buildRunLogEntry: defaults topic to "untitled" and scope to ["refine"] whe
 // ---------- estimateCost ----------
 
 test('estimateCost: DeepSeek flash+pro mixed tiers — input-includes-cacheRead subtraction, worked example', () => {
-  // models mirrors PROVIDERS.deepseek.models: mechanical tiers on flash, writing (opus) tier on pro.
-  const models = { haiku: 'deepseek-v4-flash', sonnet: 'deepseek-v4-flash', opus: 'deepseek-v4-pro' }
+  // models mirrors DEEPSEEK_MODELS: mechanical tiers on flash, writing (opus) tier on pro.
+  const models = { haiku: 'deepseek-flash', sonnet: 'deepseek-flash', opus: 'deepseek-v4-pro' }
   const usage = { input: 100000, output: 20000, cacheRead: 40000, cacheWrite: 0 }
   // usage.input (100000) INCLUDES cacheRead (40000) as a subset → fresh = 60000.
-  // cheaper model for input = flash (inMiss 0.14 < pro's 0.435); writing-stage (opus) model for output = pro (out 0.87).
-  // cost = (60000*0.14 + 40000*0.0028 + 20000*0.87) / 1e6 = (8400 + 112 + 17400) / 1e6 = 0.025912
+  // off-peak: flash (inMiss 0.15, inHit 0.003); pro (out 1.98).
+  // cost = (60000*0.15 + 40000*0.003 + 20000*1.98) / 1e6 = (9000 + 120 + 39600) / 1e6 = 0.04872
   const cost = estimateCost('deepseek', models, usage)
-  assert.deepEqual(cost, { value: 0.025912, currency: 'USD', note: 'mixed-tier approximation' })
+  assert.deepEqual(cost, { value: 0.04872, currency: 'USD', note: 'mixed-tier approximation' })
 })
 
 test('estimateCost: DeepSeek single model (no mixing) computes exactly, no approximation note', () => {
-  const models = { haiku: 'deepseek-v4-flash', sonnet: 'deepseek-v4-flash', opus: 'deepseek-v4-flash' }
+  const models = { haiku: 'deepseek-flash', sonnet: 'deepseek-flash', opus: 'deepseek-flash' }
   const usage = { input: 10000, output: 3000, cacheRead: 2000, cacheWrite: 0 }
-  // fresh = 8000; cost = (8000*0.14 + 2000*0.0028 + 3000*0.28) / 1e6 = (1120 + 5.6 + 840) / 1e6 = 0.0019656,
-  // rounded to estimateCost's 6dp = 0.001966
+  // fresh = 8000; cost = (8000*0.15 + 2000*0.003 + 3000*0.60) / 1e6 = 0.003006
   const cost = estimateCost('deepseek', models, usage)
-  assert.deepEqual(cost, { value: 0.001966, currency: 'USD', note: null })
+  assert.deepEqual(cost, { value: 0.003006, currency: 'USD', note: null })
 })
 
-test('estimateCost uses API-reported per-model token buckets exactly when available', () => {
+test('estimateCost uses API-reported per-model token buckets and peak/off-peak UTC windows', () => {
+  assert.equal(isDeepSeekPeakHour('2026-12-17T02:00:00.000Z'), true, 'Thu 02:00 UTC is peak')
+  assert.equal(isDeepSeekPeakHour('2026-12-17T04:00:00.000Z'), false, 'Thu 04:00 UTC is off-peak')
+  assert.equal(isDeepSeekPeakHour('2026-12-17T08:30:00.000Z'), true, 'Thu 08:30 UTC is peak')
+  assert.equal(isDeepSeekPeakHour('2026-12-17T10:00:00.000Z'), false, 'Thu 10:00 UTC is off-peak')
+  assert.equal(isDeepSeekPeakHour('2026-12-19T02:00:00.000Z'), false, 'Saturday is always off-peak')
+
   const usage = {
     input: 15000, output: 5000, cacheRead: 3000,
     byModel: {
-      'deepseek-v4-flash': { input: 10000, output: 2000, cacheRead: 2000 },
+      'deepseek-flash': { input: 10000, output: 2000, cacheRead: 2000 },
       'deepseek-v4-pro': { input: 5000, output: 3000, cacheRead: 1000 },
     },
   }
-  const cost = estimateCost('deepseek', { refine: 'deepseek-v4-pro' }, usage)
-  // flash=(8000*.14+2000*.0028+2000*.28), pro=(4000*.435+1000*.003625+3000*.87)
-  assert.deepEqual(cost, { value: 0.006039, currency: 'USD', note: null })
+  const offPeak = estimateCost('deepseek', { refine: 'deepseek-v4-pro' }, usage, { at: '2026-12-17T15:00:00.000Z' })
+  // flash=(8000*.15+2000*.003+2000*.60)=2406, pro=(4000*.66+1000*.022+3000*1.98)=8602 → 0.011008
+  assert.deepEqual(offPeak, { value: 0.011008, currency: 'USD', note: null })
+
+  const peak = estimateCost('deepseek', { refine: 'deepseek-v4-pro' }, usage, { at: '2026-12-17T02:00:00.000Z' })
+  assert.deepEqual(peak, { value: 0.022016, currency: 'USD', note: 'peak rate (Chinese public holidays not excluded)' })
 })
 
-test('estimateCost: deepseek-chat prices the same as deepseek-v4-flash (legacy alias)', () => {
+test('estimateCost: legacy flash aliases price the same as deepseek-flash', () => {
   const usage = { input: 10000, output: 3000, cacheRead: 2000, cacheWrite: 0 }
-  const flash = estimateCost('deepseek', { haiku: 'deepseek-v4-flash', sonnet: 'deepseek-v4-flash', opus: 'deepseek-v4-flash' }, usage)
-  const chat = estimateCost('deepseek', { haiku: 'deepseek-chat', sonnet: 'deepseek-chat', opus: 'deepseek-chat' }, usage)
+  const flash = estimateCost('deepseek', { haiku: 'deepseek-flash' }, usage)
+  const v4Flash = estimateCost('deepseek', { haiku: 'deepseek-v4-flash' }, usage)
+  const vision = estimateCost('deepseek', { haiku: 'deepseek-v4-flash-vision-exp' }, usage)
+  const chat = estimateCost('deepseek', { haiku: 'deepseek-chat' }, usage)
+  assert.deepEqual(v4Flash, flash)
+  assert.deepEqual(vision, flash)
   assert.deepEqual(chat, flash)
 })
 

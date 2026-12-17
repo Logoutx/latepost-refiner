@@ -1,5 +1,5 @@
 import { entitySchema, SCOUT_SCHEMA, SPEAKER_CANDIDATE_SCHEMA, VERIFY_SCHEMA, REFINE_REPORT_SCHEMA, DEDUP_SCHEMA, LOGIC_REPORT_SCHEMA, SINGLE_FILE_GLOSSARY, BODY_FIDELITY_GATES, OUTPUT_QUALITY_GATES, PUBLICATION_BLOCK_GATES, canonicalHeadingKey, effortFor, isWeakKey, stripDesc, longestHanziRun, scoutLooksGarbled, clusterEntities, mergeFindings, VERIFY_CHUNK, MAX_CHUNKS, entityWorth, verifyChunks, dedupListText, splitForRefine, splitForScout, mergeScoutChunks, refineSize, ONE_PASS_CHARS, SINGLE_SHOT_MAX_CHARS, singleShotMaxTokens, contentLength, findHeadingConflicts, renderGlossary, renderRefineGlossary, cleanSuspects, splitSuspects, pickNetworkUnverified, suspectUnverified, contestedQuestions, dedupQuestions, parseGlossary, mergeIntoPrior, mergeVerified, mergeDedup, excludeVerified, buildSpeakerRegistry, glossaryConflicts, weakDupFlags, applyOverridesToMerged, applyInternalDirectorySuspicion, scanTextForDirectoryNames, dropLocked, safeName, partPath, contradictionReopen, rotateReverify, ROTATE_REVERIFY } from './spec.js'
-import { READ_PAGE, READ_BYTES_PER_PAGE, readPlan, headingNote, scoutPrompt, verifyPrompt, refinePrompt, stitchPrompt, dedupPrompt, speakerCandidatePrompt, singlePassPrompt, singleShotPrompt, summaryPrompt, summaryDeliverableName, timelinePrompt, timelineDeliverableName, logicWritePrompt } from './prompts.js'
+import { READ_PAGE, READ_BYTES_PER_PAGE, readPlan, headingNote, scoutPrompt, directScoutPrompt, verifyPrompt, refinePrompt, directRefineTurnIrPrompt, stitchPrompt, dedupPrompt, directDedupPrompt, speakerCandidatePrompt, singlePassPrompt, singleShotPrompt, summaryPrompt, summaryDeliverableName, timelinePrompt, timelineDeliverableName, logicWritePrompt } from './prompts.js'
 
 export const DEFAULT_STAGE_MODELS = Object.freeze({
   scout: 'haiku', verify: 'sonnet', dedup: 'sonnet', refine: 'opus', repair: 'opus',
@@ -167,18 +167,51 @@ async function refineFile(engine, f, glossary, refineGlossary, finding, A, M) {
   if (previousPlan >= 0) A.plannedChunks[previousPlan] = plan
   else A.plannedChunks.push(plan)
   if (typeof A.onChunkPlan === 'function') A.onChunkPlan(plan)
-  if (chunks.length <= 1) {
-    // Single agent → full glossary (no token multiplication on one agent).
-    const prompt = refinePrompt(f, glossary, finding, A, chunks[0])
-    const opts = {
-      label: `refine:${f.label}`, phase: 'Refine', model: M.refine, effort: refineEffort,
-      schema: REFINE_REPORT_SCHEMA, outputPath: f.outPath,
-      validateOutput: contractValidator(chunks[0], f.outPath),
+  const canDirectTurnIr = Boolean(
+    f.refineContract
+    && A.directMode !== false
+    && typeof engine.complete === 'function'
+    && typeof cap.readFile === 'function'
+    && typeof cap.writeFile === 'function',
+  )
+  const runDirectTurnIrChunk = async (chunk, outTarget, chunkGlossary, labelBase) => {
+    const inputPath = (chunk && chunk.inputPath) || f.refinePath || f.path
+    const envelopeText = await cap.readFile(inputPath)
+    const parts = directRefineTurnIrPrompt(f, chunkGlossary, finding, A, chunk, envelopeText)
+    const validateText = async (text) => {
+      await cap.writeFile(outTarget, `${text.trim()}\n`)
+      if (typeof cap.validateRefineContractOutput === 'function') {
+        return await cap.validateRefineContractOutput(f, chunk, outTarget)
+      }
+      return { ok: true }
     }
-    let rep = await engine.agent(prompt, opts)
-    if (!rep && retryableAgentFailure(engine, opts.label)) {
-      engine.log(`精校单元：${f.label} 遇到可重试 provider 故障——只重跑该单元一次`)
-      rep = await engine.agent(prompt, { ...opts, label: `refine-retry:${f.label}` })
+    const opts = { label: labelBase, phase: 'Refine', model: M.refine, effort: refineEffort, validateText }
+    let text = await engine.complete(parts, opts)
+    if (!text && retryableAgentFailure(engine, opts.label)) {
+      engine.log(`精校单元：${labelBase} 遇到可重试 provider 故障——只重跑该单元一次`)
+      text = await engine.complete(parts, { ...opts, label: labelBase.replace(/^refine:/, 'refine-retry:') })
+    }
+    if (!text) return null
+    const headings = Array.from(String(text).matchAll(/^##\s+(.+)$/gm)).map((m) => m[1].trim()).filter(Boolean)
+    return { path: outTarget, headings, key_fixes: [], open_questions: [], direct: true }
+  }
+  if (chunks.length <= 1) {
+    let rep
+    if (canDirectTurnIr) {
+      rep = await runDirectTurnIrChunk(chunks[0], f.outPath, glossary, `refine:${f.label}`)
+    } else {
+      // Single agent → full glossary (no token multiplication on one agent).
+      const prompt = refinePrompt(f, glossary, finding, A, chunks[0])
+      const opts = {
+        label: `refine:${f.label}`, phase: 'Refine', model: M.refine, effort: refineEffort,
+        schema: REFINE_REPORT_SCHEMA, outputPath: f.outPath,
+        validateOutput: contractValidator(chunks[0], f.outPath),
+      }
+      rep = await engine.agent(prompt, opts)
+      if (!rep && retryableAgentFailure(engine, opts.label)) {
+        engine.log(`精校单元：${f.label} 遇到可重试 provider 故障——只重跑该单元一次`)
+        rep = await engine.agent(prompt, { ...opts, label: `refine-retry:${f.label}` })
+      }
     }
     if (!rep || !f.refineContract) return rep
     if (typeof cap.finalizeRefineContract !== 'function') {
@@ -207,11 +240,16 @@ async function refineFile(engine, f, glossary, refineGlossary, finding, A, M) {
   // Chunk agents get the CONDENSED glossary — it's sent to all K of them, so trimming it is the main
   // lever on chunked-refine token cost; 写法 stay identical (verified canonicals applied the same way).
   const partReps = await engine.parallel(chunks.map((c) => async () => {
+    const outPart = partPath(f.outPath, c.idx)
+    const labelBase = `refine:${f.label}#${c.idx}/${chunks.length}`
+    if (canDirectTurnIr) {
+      return await runDirectTurnIrChunk(c, outPart, refineGlossary, labelBase)
+    }
     const prompt = refinePrompt(f, refineGlossary, finding, A, c)
     const opts = {
-      label: `refine:${f.label}#${c.idx}/${chunks.length}`, phase: 'Refine', model: M.refine, effort: refineEffort,
-      schema: REFINE_REPORT_SCHEMA, outputPath: partPath(f.outPath, c.idx),
-      validateOutput: contractValidator(c, partPath(f.outPath, c.idx)),
+      label: labelBase, phase: 'Refine', model: M.refine, effort: refineEffort,
+      schema: REFINE_REPORT_SCHEMA, outputPath: outPart,
+      validateOutput: contractValidator(c, outPart),
     }
     let rep = await engine.agent(prompt, opts)
     if (!rep && retryableAgentFailure(engine, opts.label)) {
@@ -270,14 +308,34 @@ async function refineFile(engine, f, glossary, refineGlossary, finding, A, M) {
 // refine still runs from source). A partial chunk set still yields a usable per-file finding.
 async function scoutFile(engine, f, A, M, labelPrefix = 'scout') {
   const chunks = splitForScout(f)
+  const cap = (A && A.capabilities) || {}
+  const canDirectScout = Boolean(
+    A.directMode !== false
+    && typeof engine.structured === 'function'
+    && typeof cap.readFile === 'function',
+  )
+  let sourceText = null
+  if (canDirectScout) {
+    try { sourceText = await cap.readFile(f.path) } catch { sourceText = null }
+  }
   if (chunks.length === 1) {
-    const finding = await engine.agent(scoutPrompt(f, A), { label: `${labelPrefix}:${f.label}`, phase: 'Scout', model: M.scout, schema: SCOUT_SCHEMA })
+    const finding = sourceText != null
+      ? await engine.structured(directScoutPrompt(f, A, sourceText), { label: `${labelPrefix}:${f.label}`, phase: 'Scout', model: M.scout, effort: effortFor(A, 'scout'), schema: SCOUT_SCHEMA })
+      : await engine.agent(scoutPrompt(f, A), { label: `${labelPrefix}:${f.label}`, phase: 'Scout', model: M.scout, schema: SCOUT_SCHEMA })
     emitSpeakerScout(A, f, 1, [finding], finding)
     return finding
   }
   engine.log(`侦察分块：大文件 ${f.label}（约 ${refineSize(f)} 字）拆 ${chunks.length} 段并行侦察，防单代理卡死`)
-  const parts = await engine.parallel(chunks.map((c) => () =>
-    engine.agent(scoutPrompt(f, A, c), { label: `${labelPrefix}:${f.label}#${c.idx}/${c.count}`, phase: 'Scout', model: M.scout, schema: SCOUT_SCHEMA })))
+  const allLines = sourceText != null ? sourceText.split('\n') : null
+  const parts = await engine.parallel(chunks.map((c) => () => {
+    if (allLines) {
+      const from = Math.max(0, (c.startLine || 1) - 31)
+      const to = Math.min(allLines.length, (c.endLine || allLines.length) + 30)
+      const slice = allLines.slice(from, to).join('\n')
+      return engine.structured(directScoutPrompt(f, A, slice, c), { label: `${labelPrefix}:${f.label}#${c.idx}/${c.count}`, phase: 'Scout', model: M.scout, effort: effortFor(A, 'scout'), schema: SCOUT_SCHEMA })
+    }
+    return engine.agent(scoutPrompt(f, A, c), { label: `${labelPrefix}:${f.label}#${c.idx}/${c.count}`, phase: 'Scout', model: M.scout, schema: SCOUT_SCHEMA })
+  }))
   const merged = mergeScoutChunks(parts, f)
   emitSpeakerScout(A, f, chunks.length, parts, merged)
   return merged
@@ -714,10 +772,16 @@ if (!Array.isArray(A.files) || A.files.length === 0) {
   return EMPTY_RETURN('args.files 为空——需在 Step 0 预检后组装 files 再派发')
 }
 // summary / timeline / logical-order rewrite all take this session's refined output as input; a scope with a
-  // deliverable but no refine would silently produce nothing — so fail early and diagnosably.
-if ((scope.includes('summary') || scope.includes('timeline') || scope.includes('logic')) && !scope.includes('refine')) {
-  return EMPTY_RETURN('summary/时间线/逻辑顺序稿依赖本会话 refine 产物，scope 须同时含 refine（本工作流不支持只对历史成稿单独出交付物）')
+// deliverable but no refine would silently produce nothing — unless --resume hydrates a verified audited set
+// from the output directory's checkpoint (source + on-disk hashes all match and auditStatus === 'ok').
+let resumedDerivativesOnly = false
+const resumedSet = (!scope.includes('refine') && (scope.includes('summary') || scope.includes('timeline') || scope.includes('logic')) && capabilities && typeof capabilities.loadAuditedRefinedSet === 'function')
+  ? capabilities.loadAuditedRefinedSet(A.files)
+  : null
+if ((scope.includes('summary') || scope.includes('timeline') || scope.includes('logic')) && !scope.includes('refine') && !resumedSet) {
+  return EMPTY_RETURN('summary/时间线/逻辑顺序稿依赖本会话 refine 产物，scope 须同时含 refine（本工作流不支持只对历史成稿单独出交付物；若需基于既有过审成稿补跑派生件，请加 --resume）')
 }
+if (resumedSet) resumedDerivativesOnly = true
 
 // Persistent per-company glossary (P1): if Step 0 found an existing 校对表.md and passed its text (or a
 // priorGlossaryPath the host/agent reads), parse it into prior memory to seed scout + accumulate into. A.fresh
@@ -767,7 +831,32 @@ const useShortFileFastPath = !capabilities
   && refineSize(A.files[0]) < ONE_PASS_CHARS
   && !A.captureSingleShot
   && A.files[0].needsSpeakerResolution === false
-if (useShortFileFastPath) {
+if (resumedDerivativesOnly) {
+  engine.phase('Resume')
+  engine.log(`▶ 断点续跑：复用 ${resumedSet.length} 份已过审精校成稿，直接进入派生产物阶段`)
+  glossary = priorText || SINGLE_FILE_GLOSSARY
+  refined = resumedSet.map(({ file, hit }) => ({
+    path: file.outPath,
+    outPath: file.outPath,
+    headings: hit.headings || [],
+    key_fixes: hit.key_fixes || [],
+    open_questions: [],
+    speakerResolution: hit.speakerResolution || null,
+    resumedFromCheckpoint: true,
+    complete: null,
+    checkNote: '',
+    audit: {
+      status: 'ok',
+      hardFindings: [],
+      softFindings: hit.softFindings || [],
+      repaired: false,
+      repairAttempts: [],
+      anchorsAdded: hit.anchorsAdded || 0,
+      auditUnavailable: false,
+    },
+  }))
+  refinedPairs = resumedSet.map(({ file }, idx) => ({ f: file, rep: refined[idx], anchor: null }))
+} else if (useShortFileFastPath) {
   // Legacy single-short-file path: one-pass refine, skipping Scout/Verify.
   // (M11b: a batch-submit capture pass forces the else-branch so even a tiny lone file is captured as a
   // single-shot batch request via refineFileSingleShot, not sent through the one-pass Write-tool agent.)
@@ -821,7 +910,16 @@ if (useShortFileFastPath) {
 } else {
   engine.phase('Scout')
   engine.log(`▶ 1/${scope.includes('logic') ? 5 : 4} 侦察 Scout：${A.files.length} 份并行抽取实体（人名 / 品牌 / 术语 / 发言人）`)
-  let findings = await engine.parallel(A.files.map((f) => () => scoutFile(engine, f, A, M)))
+  let findings = await engine.parallel(A.files.map((f) => async () => {
+    const cached = (capabilities && typeof capabilities.getScoutCheckpoint === 'function')
+      ? capabilities.getScoutCheckpoint(f)
+      : null
+    if (cached && !scoutLooksGarbled(cached)) {
+      engine.log(`断点续跑：复用 ${f.label} 的侦察结果`)
+      return cached
+    }
+    return await scoutFile(engine, f, A, M)
+  }))
   // Garbled-scout self-healing: if a scout result looks garbled, retry it once (a haiku call is cheap); if still garbled, flag it in scoutSuspect and warn at delivery that the glossary entry for that file is unreliable.
   // The refined transcript is unaffected — refine reads the source file directly and does not blindly trust the scout output — but the archived glossary entry for that file will be dirty.
   const retryIdx = A.files.map((f, i) => (findings[i] && scoutLooksGarbled(findings[i])) ? i : -1).filter((i) => i >= 0)
@@ -836,6 +934,9 @@ if (useShortFileFastPath) {
   // Refine for that file still runs normally (it reads the source file directly, not the scout output); scoutSuspect still prompts the user to re-run scout for that file.
   // If every scout is garbled, cleanFindings is all-null → merged lists are all empty → doVerify is naturally false and dedupList is empty, so the whole verify/dedup block short-circuits safely.
   const cleanFindings = findings.map((fd) => (fd && scoutLooksGarbled(fd)) ? null : fd)
+  if (capabilities && typeof capabilities.saveScoutCheckpoint === 'function') {
+    A.files.forEach((f, i) => { if (cleanFindings[i]) capabilities.saveScoutCheckpoint(f, cleanFindings[i]) })
+  }
   // §1 user-decreed canonical overrides get their structural veto here — BEFORE verify/render — so a decree
   // (“口语 X/Y 一律写作 Z”) forces the canonical, collapses homophone clusters the weak-key guard won't merge,
   // and is GUARANTEED to appear even if the scout never surfaced it. Locked clusters skip verify (dropLocked
@@ -917,12 +1018,20 @@ if (useShortFileFastPath) {
   const dedupStats = dedupCoverage(prior, mergedThisBatch)
   const skipDedup = !!(dedupList && dedupStats.skip)
   if (skipDedup) engine.log(`疑似同指缓存：跳过语义同指排查，往次校对表覆盖 ${dedupStats.covered}/${dedupStats.total} 个非钦定实体，新/未知 ${dedupStats.unknown} 个（${Math.round(dedupStats.unknownRatio * 100)}%，阈值 ≤10%）`)
+  const useDirectVerify = Boolean(A.directMode !== false && engine.nativeSearch === true && typeof engine.structured === 'function')
+  const useDirectDedup = Boolean(A.directMode !== false && typeof engine.structured === 'function')
   const [vparts, dedupRes] = await engine.parallel([
     () => vc.chunks.length
-      ? engine.parallel(vc.chunks.map((ct, i) => () => engine.agent(verifyPrompt(ct, A), { label: `verify:${i + 1}/${vc.chunks.length}`, phase: 'Verify', model: M.verify, effort: effortFor(A, 'verify'), schema: VERIFY_SCHEMA })))
+      ? engine.parallel(vc.chunks.map((ct, i) => () => (
+          useDirectVerify
+            ? engine.structured(verifyPrompt(ct, A), { label: `verify:${i + 1}/${vc.chunks.length}`, phase: 'Verify', model: M.verify, effort: effortFor(A, 'verify'), schema: VERIFY_SCHEMA, online: true })
+            : engine.agent(verifyPrompt(ct, A), { label: `verify:${i + 1}/${vc.chunks.length}`, phase: 'Verify', model: M.verify, effort: effortFor(A, 'verify'), schema: VERIFY_SCHEMA })
+        )))
       : Promise.resolve([]),
     () => dedupList && !skipDedup
-      ? engine.agent(dedupPrompt(dedupList, A), { label: 'dedup:semantic', phase: 'Verify', model: M.dedup, effort: effortFor(A, 'dedup'), schema: DEDUP_SCHEMA })
+      ? (useDirectDedup
+          ? engine.structured(directDedupPrompt(dedupList, A), { label: 'dedup:semantic', phase: 'Verify', model: M.dedup, effort: effortFor(A, 'dedup'), schema: DEDUP_SCHEMA })
+          : engine.agent(dedupPrompt(dedupList, A), { label: 'dedup:semantic', phase: 'Verify', model: M.dedup, effort: effortFor(A, 'dedup'), schema: DEDUP_SCHEMA }))
       : Promise.resolve(null),
   ])
   const goodParts = (vparts || []).filter(Boolean)
@@ -961,13 +1070,25 @@ if (useShortFileFastPath) {
   const refineGlossary = renderRefineGlossary(merged, allVerified, allDedup, A)
 
   let positional = []
+  const cachedRefined = new Map()
   if (scope.includes('refine')) {
+    if (capabilities && typeof capabilities.getRefinedCheckpoint === 'function') {
+      for (const f of A.files) {
+        const hit = capabilities.getRefinedCheckpoint(f, glossary)
+        if (hit) {
+          cachedRefined.set(f.label, hit)
+          if (hit.speakerResolution) f.speakerResolution = hit.speakerResolution
+          engine.log(`断点续跑：复用 ${f.label} 的已过审精校成稿（跳过精校与审计）`)
+        }
+      }
+    }
     // Speaker identity is a whole-file decision owned by Scout, not by independent Refine chunks. Universal
     // materializes that mapping into a disposable, line-for-line input copy here. The original path stays on f
     // for source-aware audit; only Refine switches to refinePath. Runtimes without fs capability keep the prior
     // prompt-only behaviour.
     if (capabilities && typeof capabilities.prepareSpeakerInput === 'function') {
       const prepared = await engine.parallel(A.files.map((f, i) => async () => {
+        if (cachedRefined.has(f.label)) return null
         const finding = cleanFindings[i] || {}
         try { return await capabilities.prepareSpeakerInput(f, finding) } catch (e) {
           if (capabilities.requireTurnContract) return { turnContractFailure: e }
@@ -1018,9 +1139,11 @@ if (useShortFileFastPath) {
     // the glossary is only an aid, so a stalled cheap scout degrades the glossary but
     // never blocks the expensive pass. No barrier between files (pipeline).
     positional = await engine.pipeline(A.files,
-      (f, _f, i) => f.refinePreparationFailed
-        ? Promise.resolve(null)
-        : refineFile(engine, f, glossary, refineGlossary, cleanFindings[i] || {}, A, M))
+      (f, _f, i) => cachedRefined.has(f.label)
+        ? Promise.resolve(cachedRefined.get(f.label))
+        : (f.refinePreparationFailed
+            ? Promise.resolve(null)
+            : refineFile(engine, f, glossary, refineGlossary, cleanFindings[i] || {}, A, M)))
   }
   scoutFailed = A.files.filter((f, i) => scope.includes('refine') && positional[i] && !findings[i]).map((f) => f.label)
   if (scoutFailed.length) engine.log(`侦察未返回、已照常精校（校对表缺这几份实体，网络稳定后可重扫）：${scoutFailed.join('、')}`)
@@ -1028,7 +1151,7 @@ if (useShortFileFastPath) {
   refined = positional.map((rep, i) => rep && Object.assign({}, rep, {
     outPath: A.files[i].outPath,
     complete: null,
-    checkNote: '审计待跑',
+    checkNote: rep.resumedFromCheckpoint ? '' : '审计待跑',
     ...(A.files[i].speakerResolution ? { speakerResolution: A.files[i].speakerResolution } : {}),
   })).filter(Boolean)
   refinedPairs = A.files.map((f, i) => ({ f, rep: positional[i], anchor: cleanFindings[i] && cleanFindings[i].ending_anchor })).filter((p) => p.rep)
@@ -1040,7 +1163,7 @@ if (useShortFileFastPath) {
 // are left visible for the final fail-closed check below — never guessed or stripped.
 if (scope.includes('refine') && refinedPairs.length && capabilities && typeof capabilities.enforceSpeakerOutput === 'function') {
   const normalized = await engine.parallel(refinedPairs.map(({ f, rep }) => async () => {
-    if (!rep || rep.captured) return null
+    if (!rep || rep.captured || rep.resumedFromCheckpoint) return null
     try { return await capabilities.enforceSpeakerOutput(f, 'post_refine') } catch (e) {
       engine.log(`发言人输出收口失败：${f.label}（${(e && e.message) || e}）——最终结构契约将拒绝该草稿`)
       return { contractUnavailable: true, unknownLabels: [], violations: [] }
@@ -1080,7 +1203,7 @@ speakerResolutions = A.files.filter((f) => f.speakerResolution).map((f) => ({
 // repair; without (CC sandbox) a subagent runs audit_refined.mjs. Skipped for a scope with no refine output.
 // M11b: on a batch-submit capture pass (A.captureSingleShot), no 成稿 is on disk yet (files are written on
 // resume), so every captured rep is excluded from the audit gate here — resume runs the full audit after fetch.
-const pairsToAudit = refinedPairs.filter((p) => !(p.rep && p.rep.captured))
+const pairsToAudit = refinedPairs.filter((p) => !(p.rep && (p.rep.captured || p.rep.resumedFromCheckpoint)))
 if (scope.includes('refine') && pairsToAudit.length) {
   // Adjudicate residual shape candidates before the source-aware audit. Attribution uses the same parser, so
   // waiting until the final contract would let an uncertain label become a hard attribution mismatch first.
@@ -1301,14 +1424,27 @@ speakerResolutions = A.files.filter((f) => f.speakerResolution).map((f) => ({
   ...f.speakerResolution,
 }))
 
+// Persist verified checkpoints for all files that passed final audit (including after speaker identity finalization).
+if (scope.includes('refine') && capabilities && typeof capabilities.saveRefinedCheckpoint === 'function') {
+  for (const { f } of pairsToAudit) {
+    const entry = refined.find((item) => (item.outPath || item.path) === f.outPath)
+    if (entry && entry.audit && entry.audit.status === 'ok' && !entry.audit.auditUnavailable
+        && !auditFailed.some((item) => item.path === f.outPath)
+        && !auditUnavailable.some((item) => item.path === f.outPath)) {
+      capabilities.saveRefinedCheckpoint(f, glossary, entry, entry.audit)
+    }
+  }
+}
+
 // Derivatives may only read FINAL bodies. The main transcript is still delivered when blocked (with review /
 // visible markers), but logic/summary/timeline are withheld rather than fossilising a known gap or speaker swap.
 const derivativesRequested = ['logic', 'summary', 'timeline'].filter((x) => scope.includes(x))
+const auditedOrResumedCount = pairsToAudit.length + refinedPairs.filter((p) => p.rep && p.rep.resumedFromCheckpoint).length
 const finalBodiesReady = refined.length > 0
   && failed.length === 0
   && auditFailed.length === 0
   && auditUnavailable.length === 0
-  && pairsToAudit.length === refinedPairs.length
+  && auditedOrResumedCount === refinedPairs.length
   && refined.every((r) => r.audit && r.audit.status === 'ok')
 if (derivativesRequested.length && !finalBodiesReady) {
   derivativesSkipped = derivativesRequested.map((kind) => ({ kind, reason: '正文未完成或忠实性审计未通过' }))

@@ -1,6 +1,7 @@
 // ===== Job-scoped web tools ==================================================
-// Production stack: Tavily search by default, Serper as an optional alternate →
-// Jina Reader → SSRF-safe local fallback.
+// Production stack: Tavily / Serper (when explicitly configured) → DeepSeek Search API (reusing
+// DEEPSEEK_API_KEY) ; fetch prefers DeepSeek Fetch API (when DEEPSEEK_API_KEY is set without an
+// explicit JINA_API_KEY) or Jina Reader → SSRF-safe local fallback.
 // The runtime owns all mutable state (budget, caches, allow-set, telemetry) for ONE job.
 
 import dns from 'node:dns'
@@ -10,11 +11,14 @@ import net from 'node:net'
 
 export const SERPER_ENDPOINT = 'https://google.serper.dev/search'
 export const TAVILY_ENDPOINT = 'https://api.tavily.com/search'
+export const DEEPSEEK_SEARCH_ENDPOINT = 'https://api.deepseek.com/v1/tools/search'
+export const DEEPSEEK_FETCH_ENDPOINT = 'https://api.deepseek.com/v1/tools/fetch'
 export const JINA_READER_PREFIX = 'https://r.jina.ai/'
 export const DOH_ENDPOINT = 'https://dns.google/resolve'
 export const WEB_TELEMETRY_FIELDS = Object.freeze([
   'searchCalls', 'searchAttempts', 'searchBilled', 'searchCacheHits', 'searchBudgetRejected', 'searchFailures',
   'fetchCalls', 'fetchCacheHits', 'fetchJinaAttempts', 'fetchJinaSuccess', 'fetchJinaTokens', 'fetchJinaUsageMissing',
+  'fetchDeepSeekAttempts', 'fetchDeepSeekSuccess',
   'fetchLocalAttempts', 'fetchLocalSuccess', 'fetchFailures',
 ])
 
@@ -205,7 +209,7 @@ async function localHttpFetch(raw, { resolveAddresses = (host) => publicAddresse
 
 export function makeWebRuntime(opts = {}) {
   const {
-    tavilyApiKey, searchApiKey, readerApiKey, searchFn,
+    tavilyApiKey, searchApiKey, deepseekApiKey, readerApiKey, searchFn,
     onLog,
     fetchImpl = globalThis.fetch, localFetchFn,
     dnsLookup = dns.promises.lookup,
@@ -302,18 +306,64 @@ export function makeWebRuntime(opts = {}) {
     throw last || new Error('Tavily 搜索失败')
   }
 
+  async function doDeepSeekSearch(query) {
+    if (!deepseekApiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
+    const count = Math.max(1, Math.min(50, Math.floor(Number(searchK) || 5)))
+    let last
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let res
+      try {
+        stats.searchAttempts += 1
+        res = await fetchWithTimeout(fetchImpl, DEEPSEEK_SEARCH_ENDPOINT, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${deepseekApiKey}`,
+          },
+          body: JSON.stringify({ query, count }),
+        }, SEARCH_TIMEOUT_MS)
+      } catch (e) {
+        last = e
+        if (attempt === 0) continue
+        throw e
+      }
+      if (res.ok) {
+        let json
+        try { json = await res.json() } catch (e) { throw new Error(`DeepSeek Search 2xx JSON 无法解析：${e.message}`) }
+        if (!json || !Array.isArray(json.results)) throw new Error('DeepSeek Search 2xx 响应缺少 results 数组')
+        // Per DeepSeek Search API billing: only HTTP 200 with a non-empty results array is billed.
+        if (json.results.length > 0) stats.searchBilled += 1
+        return json.results.slice(0, searchK).map((x) => ({
+          title: (x && x.title) || '',
+          url: (x && x.url) || '',
+          snippet: ((x && x.summary && String(x.summary).trim()) || (x && x.snippet) || ''),
+        })).filter((x) => x.url)
+      }
+      last = new Error(`DeepSeek Search HTTP ${res.status}`)
+      if (!(retryableStatus(res.status) || res.status === 408) || attempt > 0) throw last
+      await wait(retryDelayMs(res))
+    }
+    throw last || new Error('DeepSeek Search 搜索失败')
+  }
+
   async function doConfiguredSearch(query) {
-    if (!tavilyApiKey) {
-      if (searchApiKey) return await doSerper(query)
-      throw new Error('未配置 TAVILY_API_KEY 或 SERPER_API_KEY')
+    const backends = []
+    if (tavilyApiKey) backends.push({ name: 'Tavily', run: doTavily })
+    if (searchApiKey) backends.push({ name: 'Serper', run: doSerper })
+    if (deepseekApiKey) backends.push({ name: 'DeepSeek Search', run: doDeepSeekSearch })
+    if (!backends.length) throw new Error('未配置 TAVILY_API_KEY、SERPER_API_KEY 或 DEEPSEEK_API_KEY')
+    let lastError
+    for (let i = 0; i < backends.length; i += 1) {
+      try {
+        return await backends[i].run(query)
+      } catch (error) {
+        lastError = error
+        if (i + 1 < backends.length) {
+          log(`搜索后备：${backends[i].name} 失败，改用 ${backends[i + 1].name}`)
+        }
+      }
     }
-    try {
-      return await doTavily(query)
-    } catch (error) {
-      if (!searchApiKey) throw error
-      log('搜索后备：Tavily 失败，改用 Serper')
-      return await doSerper(query)
-    }
+    throw lastError
   }
 
   async function search(queryRaw) {
@@ -344,6 +394,42 @@ export function makeWebRuntime(opts = {}) {
     })()
     searchInflight.set(key, work)
     try { return formatSearchResults(await work) } catch (e) { return `web_search 出错：${e.message}` }
+  }
+
+  async function deepseekFetch(canonical) {
+    if (!deepseekApiKey) throw new Error('未配置 DEEPSEEK_API_KEY')
+    let last
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      let res
+      try {
+        stats.fetchDeepSeekAttempts += 1
+        res = await fetchWithTimeout(fetchImpl, DEEPSEEK_FETCH_ENDPOINT, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${deepseekApiKey}`,
+          },
+          body: JSON.stringify({ url: canonical }),
+        }, FETCH_TIMEOUT_MS)
+      } catch (e) {
+        last = e
+        if (attempt === 0) continue
+        throw e
+      }
+      if (res.ok) {
+        let json
+        try { json = await res.json() } catch (e) { throw new Error(`DeepSeek Fetch 2xx JSON 无法解析：${e.message}`) }
+        const content = json && typeof json.content === 'string' ? json.content.trim() : ''
+        if (!content) throw new Error('DeepSeek Fetch 返回空正文')
+        stats.fetchDeepSeekSuccess += 1
+        const title = json && typeof json.title === 'string' ? json.title.trim() : ''
+        return (title && !content.startsWith('# ')) ? `# ${title}\n\n${content}` : content
+      }
+      last = new Error(`DeepSeek Fetch HTTP ${res.status}`)
+      if (!(retryableStatus(res.status) || res.status === 408) || attempt > 0) throw last
+      await wait(retryDelayMs(res))
+    }
+    throw last || new Error('DeepSeek Fetch 抓取失败')
   }
 
   async function jinaFetch(canonical) {
@@ -396,11 +482,18 @@ export function makeWebRuntime(opts = {}) {
     if (fetchInflight.has(canonical)) { stats.fetchCacheHits += 1; return await fetchInflight.get(canonical) }
     const work = (async () => {
       try {
-        // Validate DNS before either Jina or local fallback. This prevents a search result from laundering a
-        // localhost/private hostname through the public Reader service.
+        // Validate DNS before DeepSeek Fetch, Jina, or local fallback so a search result cannot launder a
+        // localhost/private hostname through a remote fetcher service.
         await resolveAddresses(shaped.host)
+        const fetchers = deepseekApiKey
+          ? (readerApiKey ? [jinaFetch, deepseekFetch, fallbackFetch] : [deepseekFetch, jinaFetch, fallbackFetch])
+          : [jinaFetch, fallbackFetch]
         let text
-        try { text = await jinaFetch(canonical) } catch { text = await fallbackFetch(canonical) }
+        let lastErr
+        for (const fn of fetchers) {
+          try { text = await fn(canonical); break } catch (err) { lastErr = err }
+        }
+        if (text == null) throw lastErr || new Error('网页抓取失败')
         const rendered = untrusted(text)
         fetchCache.set(canonical, rendered)
         return rendered

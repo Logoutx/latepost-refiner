@@ -107,10 +107,11 @@ jobs:
           gh release create latest --title "Latest build" --notes placeholder 2>/dev/null || true
           gh release edit latest \
             --title "Latest build" \
-            --notes "Auto-built from main on every push. 按模型下载：latepost-refiner-claude-skill.zip（拖进 ~/.claude/skills/）；latepost-refiner-codex-skill.zip（拖进 Codex 技能目录）；latepost-refiner-deepseek-mac.zip（Mac 免安装：解压后右键打开 启动.command，Apple Silicon / Intel 自动适配，不需要 Node/Homebrew）。"
+            --notes "Auto-built from main on every push. 按模型下载：latepost-refiner-claude-skill.zip（拖进 ~/.claude/skills/）；latepost-refiner-codex-skill.zip（拖进 Codex 技能目录）；latepost-refiner-gemini-skill.zip（拖进 ~/.gemini/skills/ 或 Antigravity skills 目录）；latepost-refiner-deepseek-mac.zip（Mac 免安装本地网页版，现已支持 Gemini 与 DeepSeek 双引擎：解压后右键打开 启动.command，Apple Silicon / Intel 自动适配，不需要 Node/Homebrew）。"
           gh release upload latest \
             dist-zips/latepost-refiner-claude-skill.zip \
             dist-zips/latepost-refiner-codex-skill.zip \
+            dist-zips/latepost-refiner-gemini-skill.zip \
             dist-zips/latepost-refiner-deepseek-mac.zip \
             --clobber
           # retire the old single all-in-one asset

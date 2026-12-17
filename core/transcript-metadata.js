@@ -188,13 +188,50 @@ ${finalSection}
 export async function extractTranscriptMetadata(engine, file, context = {}) {
   if (!engine || typeof engine.agent !== 'function' || !file) return sanitizeTranscriptMetadata(null)
   try {
-    const raw = await engine.agent(transcriptMetadataPrompt(file, context), {
-      label: `metadata:${file.label || 'transcript'}`,
-      phase: context.refinedFile ? 'Deliver' : 'Scout',
-      model: context.model || 'haiku',
-      schema: TRANSCRIPT_METADATA_SCHEMA,
-      filePolicy: readOnlyFilePolicy(file, context.refinedFile),
-    })
+    let raw = null
+    // Direct structured fast-path when engine supports single-turn structured completion and caller supplies in-memory text
+    if (typeof engine.structured === 'function' && typeof context.sourceText === 'string') {
+      const refinedSection = typeof context.refinedText === 'string'
+        ? `\n<最终精校稿>\n${context.refinedText}\n</最终精校稿>\n\n全文说话人映射：\n${compactSpeakerResolution(context.speakerResolution)}\n\n逐轨身份注册表：\n${compactSpeakerRegistry(context.speakerRegistry, context.speakerResolution)}`
+        : ''
+      const system = `你是访谈转录的“目录身份定稿”代理。你的输出只用于建立转录稿目录和交付命名，不参与正文改写。
+规则：
+1. 源稿是身份事实的最高依据；最终精校稿只用于理解已经规范化的表达，说话人映射只用于确认角色归属。不得采用仅在精校稿中新增、却无法回指源稿或说话人映射的姓名、机构或身份。
+2. 不联网，不用外部记忆补全。
+3. interviewee_name 沿用历史字段名，实际表示本稿核心人物：访谈取主要受访者，单人播客、独白或演讲取主讲人/作者。不能填写“受访者”“嘉宾”“发言人 1”等角色，也不能把记者、PR 或稿件编辑当成访谈核心人物。
+4. organization_name 是内容发生时核心人物明确所属的公司或机构，不是稿中讨论到的其它公司。媒体、学校、政府、基金会等也属于机构。
+5. role_title 是稿内能够确认的简短身份，用于“人物-身份”文件名；不超过 8 字，优先职业或职务，可在确有必要时写“机构+职务”，不能只复制 organization_name。
+6. 若既有目录中已有同一实体，必须原样复用其 canonical_name；稿内其它明确写法放 aliases。不要仅因字面相近就强行合并。
+7. 多位受访者时，仅在稿件明确存在主受访者时填写；主次不清则姓名留空，并在 evidence 说明“多位受访者，主次不明”。
+8. 姓名、机构、简短身份、人物介绍分别判断，不能确认的字段单独留空；不要为了填满字段而猜测。
+9. interviewee_intro 用一到两句具体说明受访者做什么、为何与本次访谈主题相关；只写稿内可确认的信息，不写评价、宣传话术或外部常识。
+10. speaker_assignments 必须逐轨输出，只能引用注册表已有 speaker_track_id；不得从最终 Markdown 的标签文字反推或新造轨道。canonical_name 只能填规范人名，不能填“说话人 1”“记者”“受访者”等编号或角色。无法确认时 canonical_name 留空。
+11. 逐轨 canonical_name 只有在源稿自我介绍、直接称呼、标题/明确身份说明等直接证据成立时才能标 high；每条 high 必须写具体 evidence。多处弱线索只能标 medium，冲突或猜测标 low。已确认轨道若出现不同姓名，不得擅自覆盖，应保留现状并在 evidence 说明冲突。
+12. top-level high 仅用于标题、自我介绍、明确身份说明等直接证据；medium 用于多处一致且无冲突的稿内线索；只剩弱推断或有冲突时 confidence=low。top-level confidence=low 时姓名、机构、简短身份和人物介绍必须留空；这不妨碍分别报告有直接证据的逐轨身份。
+13. evidence 只写不超过两句的稿内依据或无法确认原因，不要长段摘录。`
+      const user = `采访主题：${context.topic || '未提供'}
+采访背景：${context.background || '未提供'}
+既有规范实体目录：
+${compactCatalog(context.catalog)}
+
+<原始转录>
+${context.sourceText}
+</原始转录>${refinedSection}`
+      raw = await engine.structured({ system, user }, {
+        label: `metadata:${file.label || 'transcript'}`,
+        phase: context.refinedFile ? 'Deliver' : 'Scout',
+        model: context.model || 'haiku',
+        schema: TRANSCRIPT_METADATA_SCHEMA,
+      })
+    } else {
+      raw = await engine.agent(transcriptMetadataPrompt(file, context), {
+        label: `metadata:${file.label || 'transcript'}`,
+        phase: context.refinedFile ? 'Deliver' : 'Scout',
+        model: context.model || 'haiku',
+        schema: TRANSCRIPT_METADATA_SCHEMA,
+        filePolicy: readOnlyFilePolicy(file, context.refinedFile),
+      })
+    }
     return sanitizeTranscriptMetadata(raw)
   } catch (error) {
     if (typeof engine.log === 'function') engine.log(`metadata extraction failed: ${error && error.message ? error.message : String(error)}`)
