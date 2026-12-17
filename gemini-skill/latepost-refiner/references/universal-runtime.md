@@ -28,7 +28,7 @@ GEMINI_API_KEY=... node universal/cli.js \
 - `--profile flagship`：写作档升级为 `gemini-4-neon`。
 - `--profile lite`：`gemini-3.5-flash-lite` + `gemini-3.8-flash`（极速低成本）。
 - `--resume`：基于源文与校对表 SHA-256 哈希跳过已通过审计的阶段；也支持在已有过审精校稿的基础上直接 `--scope summary,timeline --resume` 补跑派生件。
-- **多模态直读**：Gemini 模式原生支持 `.mp3`/`.m4a`/`.wav`/`.ogg`/`.flac`/`.aac`/`.webm` 音频逐字直转，以及在未装 `markitdown` 时直读 `.pdf`。
+- **多模态直读**：Gemini 模式原生支持 `.mp3`/`.m4a`/`.wav`/`.ogg`/`.flac`/`.aac`/`.webm` 音频逐字直转（含说话人区分），以及在未装 `markitdown` 时直读 `.pdf`。DeepSeek 模式默认复用 `DEEPSEEK_API_KEY` 调用官方 Search/Fetch API（免 Tavily）、OCR API（`.pdf`/`.doc`/`.ppt`/`.pptx`）与 ASR API（≤8 MiB / ≤120s 16-bit PCM `.wav` 或 Ogg Opus `.ogg`；更长音频或其它格式需装 `ffmpeg` 自动转码分段，不含说话人分离）。
 
 ### 本地网页版
 
@@ -36,7 +36,7 @@ GEMINI_API_KEY=... node universal/cli.js \
 npm run web
 ```
 
-打开本地页面后可在顶部切换 **Gemini**（支持均衡/旗舰/极速档位，内置 Google 搜索）或 **DeepSeek**，密钥只在本次运行内存使用、不落盘。
+打开本地页面后可在顶部切换 **Gemini**（支持均衡/旗舰/极速档位，内置 Google 搜索）或 **DeepSeek**（默认复用官方 Search/Fetch API，免 Tavily），密钥只在本次运行内存使用、不落盘。
 
 ## 隐私与信源提示
 

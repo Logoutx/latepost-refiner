@@ -74,7 +74,7 @@ test('metadata extractor uses the scout model and exposes canonical catalog', as
   }
   const result = await extractTranscriptMetadata(engine, file, {
     topic: '对话徐大全',
-    model: 'deepseek-v4-flash',
+    model: 'deepseek-flash',
     catalog: {
       people: [{ canonical_name: '徐大全', aliases: ['徐老师'] }],
       organizations: [{ canonical_name: '示例科技', aliases: [] }],
@@ -101,7 +101,7 @@ test('metadata extractor uses the scout model and exposes canonical catalog', as
 
   assert.equal(captured.options.label, 'metadata:source')
   assert.equal(captured.options.phase, 'Deliver')
-  assert.equal(captured.options.model, 'deepseek-v4-flash')
+  assert.equal(captured.options.model, 'deepseek-flash')
   assert.deepEqual(captured.options.filePolicy.readPaths, ['/tmp/source.md', '/tmp/refined.md'])
   assert.deepEqual(captured.options.filePolicy.writeRoots, [])
   assert.match(captured.prompt, /"canonical_name":"徐大全"/)

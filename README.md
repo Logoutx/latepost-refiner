@@ -15,7 +15,7 @@
 | Claude | Claude Code 技能 | 走 Claude 订阅 |
 | Codex | Codex 技能 | 走 Codex 订阅 |
 | Gemini | Gemini CLI / Antigravity 技能，或 命令行 / 本地网页版 | 技能版零 Key（走订阅 / `run_workflow`）；API 版填 `GEMINI_API_KEY`（内置 Google Search Grounding，无需 Tavily，且原生支持 PDF 与音频直转） |
-| DeepSeek | 命令行 或 本地网页版 | DeepSeek API（`DEEPSEEK_API_KEY` 必填，建议再加 `TAVILY_API_KEY`——不填则无法联网核实、无时间线） |
+| DeepSeek | 命令行 或 本地网页版 | DeepSeek API（仅填 `DEEPSEEK_API_KEY` 即可：默认复用官方 Search/Fetch API 免 Tavily，另支持 OCR API 与 ASR API；可选填 `TAVILY_API_KEY` / `SERPER_API_KEY` 优先覆盖搜索，未配置任何搜索 Key 时联网核实与时间线降级为不联网） |
 
 ## 安装
 
@@ -46,9 +46,10 @@ git clone 后：`ln -s "$(pwd)/claude-code-skill" ~/.claude/skills/latepost-refi
 `npm install`；`cp .env.example .env` 填 `GEMINI_API_KEY` 或 `DEEPSEEK_API_KEY`；
 - Gemini（内置 Google Search Grounding + PDF/音频多模态直读 + `--resume` 断点续跑）：
   `node universal/cli.js --provider gemini --files 访谈.m4a 补充.pdf --topic … --resume`
-- DeepSeek：`node universal/cli.js --provider deepseek --files … --topic …`
+- DeepSeek（默认复用官方 Search/Fetch API，免 Tavily；支持 OCR/ASR 工具 API）：
+  `node universal/cli.js --provider deepseek --files … --topic …`
 - 本地网页版：`npm run web`
-docx/srt 开箱即用；DeepSeek 版处理 pdf/pptx/xlsx 时新机器先跑一次 `bash scripts/setup-converters.sh`（Gemini 版无需 markitdown 即可直读 PDF 与音频）。
+docx/srt 开箱即用；未装 `markitdown` 时，Gemini 版可直读 `.pdf` 与各类音频，DeepSeek 版可走官方 OCR API 直读 `.pdf/.doc/.ppt/.pptx`（`.xlsx` 仍需 `markitdown`，可跑 `bash scripts/setup-converters.sh`），并支持官方 ASR API（原生限 ≤8 MiB / ≤120s 16-bit PCM `.wav` 或 Ogg Opus `.ogg`；更长音频或其他格式装 `ffmpeg` 后自动转码分段，不含说话人分离）。
 
 ## 如何工作
 
@@ -56,16 +57,16 @@ docx/srt 开箱即用；DeepSeek 版处理 pdf/pptx/xlsx 时新机器先跑一�
 
 | 步骤 | 做什么 | Claude 版 | Codex 版 | Gemini 版 | DeepSeek 版 |
 |---|---|---|---|---|---|
-| 侦察 | 每份转录并行读一遍，抽取人名、品牌、术语、发言人与待核实项 | Haiku | gpt-5.4-mini（low） | gemini-3.8-flash（low，API 单轮直通） | deepseek-v4-flash（API 单轮直通） |
+| 侦察 | 每份转录并行读一遍，抽取人名、品牌、术语、发言人与待核实项 | Haiku | gpt-5.4-mini（low） | gemini-3.8-flash（low，API 单轮直通） | deepseek-flash（API 单轮直通） |
 | 合并聚类 | 纯 JS 按真名合并；“X 总”等敬称不与未经确认的同名对象乱并 | 不调模型 | 不调模型 | 不调模型 | 不调模型 |
-| 联网核实 | 分批查询公开资料，核实关键人名、公司、产品和术语的标准写法 | Sonnet | gpt-5.4（medium） | gemini-3.8-flash（medium），内置 Google Search Grounding + URL Context | deepseek-v4-flash，搜索走 Tavily |
-| 同指去重 | 找出写法不同但实际指向同一对象的实体，例如同音人名、简称和口号的不同转写 | Sonnet | gpt-5.4（medium） | gemini-3.8-flash（medium，单轮直通） | deepseek-v4-flash（单轮直通） |
+| 联网核实 | 分批查询公开资料，核实关键人名、公司、产品和术语的标准写法 | Sonnet | gpt-5.4（medium） | gemini-3.8-flash（medium），内置 Google Search Grounding + URL Context | deepseek-flash，默认走 DeepSeek Search/Fetch API（免 Tavily，可选 Tavily/Serper 覆盖） |
+| 同指去重 | 找出写法不同但实际指向同一对象的实体，例如同音人名、简称和口号的不同转写 | Sonnet | gpt-5.4（medium） | gemini-3.8-flash（medium，单轮直通） | deepseek-flash（单轮直通） |
 | 精校 | 逐份精校：删除口癖和无意义重复、修复 ASR 噪声、增加小标题，并按校对表统一写法 | Opus | gpt-5.5（high） | API 默认 gemini-4-hydrogen（可选 flagship `gemini-4-neon`），超过 24,000 字自动分块，Turn IR v2 单轮直通 | deepseek-v4-pro；超过 10,000 字自动分块，Turn IR v2 单轮直通 |
 | 源比对审计 | 纯 JS 比对源文与精校稿，检查压缩、内容缺口、数字漂移和结尾遗漏；完整性由此判定 | 不调模型 | 不调模型 | 不调模型 | 不调模型 |
 | 审计修复 | 审计标出硬问题时自动定点修复，只改点名位置、不重写全文；修不好就在成稿插入可见的内容缺口标记、写进 review.md | Opus | gpt-5.5（high） | gemini-4-hydrogen / gemini-4-neon | deepseek-v4-pro |
 | 逻辑重排（可选） | 在不改写正文的前提下，把问答从录音顺序重排为叙事顺序，并通过逐段对应审计 | Opus | gpt-5.5（high） | gemini-4-hydrogen / gemini-4-neon | deepseek-v4-pro |
 | 总结（可选） | 从精校稿生成分类要点、核心判断和金句，不以总结替代完整精校稿 | Opus | gpt-5.4（medium） | gemini-4-hydrogen（high） | deepseek-v4-pro |
-| 时间线（可选） | 结合精校稿和公开资料，整理人物、公司、产品与事件的发展时间线 | Opus | gpt-5.4（high） | gemini-4-hydrogen（high），内置 Google Search Grounding | deepseek-v4-pro |
+| 时间线（可选） | 结合精校稿和公开资料，整理人物、公司、产品与事件的发展时间线 | Opus | gpt-5.4（high） | gemini-4-hydrogen（high），内置 Google Search Grounding | deepseek-v4-pro，默认走 DeepSeek Search/Fetch API |
 
 ## 架构
 
@@ -80,7 +81,7 @@ core/                所有逻辑的唯一出处
 engines/             Universal API 引擎层（Claude Code 版的引擎是 Workflow 全局，见 build/bootstrap-cc.js）
   shared.js          共享后置校验、振荡保护、JSON/围栏提取与并发控制
   gemini.js          Gemini 引擎（@google/genai）：内置 Google Search Grounding、thoughtSignature 透传、隐式缓存观测、PDF/音频多模态直转
-  deepseek.js        DeepSeek 引擎（OpenAI 兼容接口 + Tavily/Serper/Jina）
+  deepseek.js        DeepSeek 引擎（OpenAI 兼容接口 + DeepSeek Search/Fetch/OCR/ASR，可选 Tavily/Serper/Jina）
   fileops.js         Read/Write/Edit/Concat 工具实现，带沙箱限制
 build/build-cc.mjs   把 core 和 Claude Code 引擎打包成自包含的 workflow.js
 build/sync-skills.mjs 单源同步所有技能目录的共享文件副本

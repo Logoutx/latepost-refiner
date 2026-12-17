@@ -84,7 +84,7 @@
         <label>AI 引擎</label>
         <select id="provider">
           <option value="gemini">Gemini（内置 Google 搜索，免 Tavily，支持音频/PDF 直读）</option>
-          <option value="deepseek">DeepSeek（V4 Flash/Pro + Tavily 搜索）</option>
+          <option value="deepseek">DeepSeek（Flash/V4 Pro，默认复用官方 Search/Fetch，免 Tavily）</option>
         </select>
       </div>
       <div id="geminiProfileWrap">
@@ -112,19 +112,19 @@
         <input type="password" id="apiKey" placeholder="仅本次使用，不保存" autocomplete="off">
       </div>
       <div>
-        <label><a href="https://app.tavily.com/home" target="_blank" rel="noopener">Tavily API Key</a> <span class="opt">联网核实/时间线用</span></label>
-        <input type="password" id="tavilyKey" placeholder="仅本次使用，不保存" autocomplete="off">
+        <label><a href="https://app.tavily.com/home" target="_blank" rel="noopener">Tavily API Key</a> <span class="opt">可选，优先覆盖 DeepSeek 搜索</span></label>
+        <input type="password" id="tavilyKey" placeholder="留空即用 DeepSeek 自带搜索，不保存" autocomplete="off">
       </div>
     </div>
     <details class="optional-keys" id="optionalKeysBox">
-      <summary>可选后备密钥（DeepSeek 联网备选）</summary>
+      <summary>可选覆盖密钥（DeepSeek 联网/抓取）</summary>
       <div class="row">
         <div>
-          <label>Serper API Key <span class="opt">Tavily 失败或未配置时使用</span></label>
+          <label>Serper API Key <span class="opt">未填 Tavily 时优先覆盖搜索</span></label>
           <input type="password" id="serperKey" placeholder="可选，不保存" autocomplete="off">
         </div>
         <div>
-          <label>Jina API Key <span class="opt">网页正文提取，可选</span></label>
+          <label>Jina API Key <span class="opt">填写后优先替代 DeepSeek Fetch</span></label>
           <input type="password" id="jinaKey" placeholder="可选，不保存" autocomplete="off">
         </div>
       </div>
@@ -136,10 +136,10 @@
   <div class="card">
     <h2>输入</h2>
     <div class="filebox" id="filebox" tabindex="0">
-      选择转录或音频文件<br><span class="opt">.txt / .md / .srt / .docx / .pdf · Gemini 另支持 .mp3 / .m4a / .wav 音频直转</span>
+      选择转录或音频文件<br><span class="opt">.txt / .md / .srt / .docx / .pdf / 音频 · Gemini 原生支持长音频与说话人；DeepSeek 支持 OCR（.pdf/.doc/.ppt/.pptx）与 ASR（长音频需装 ffmpeg，无说话人分离）</span>
     </div>
     <input type="file" id="files" multiple class="hidden"
-           accept=".txt,.md,.srt,.docx,.pdf,.mp3,.m4a,.wav,.ogg,.flac,.aac,.webm,text/plain,text/markdown,audio/*">
+           accept=".txt,.md,.srt,.docx,.doc,.pptx,.ppt,.xlsx,.pdf,.mp3,.m4a,.wav,.ogg,.flac,.aac,.webm,text/plain,text/markdown,audio/*">
     <ul id="fileList"></ul>
     <p class="hint" id="fileEstimate"></p>
     <div class="row" style="margin-top:8px">
@@ -210,7 +210,7 @@ function syncProviderUi() {
   if ($('searchHint')) {
     $('searchHint').textContent = isGemini
       ? 'Gemini 模式内置 Google Search Grounding 与网页读取，无需额外配置 Tavily / Serper / Jina。'
-      : 'Tavily 是首选搜索后端；不填 Tavily 时，若填了 Serper 也能联网核实。两者都不填时，名词核实和时间线会降级为不联网。'
+      : 'DeepSeek 模式默认复用 DEEPSEEK_API_KEY 调用官方 Search/Fetch API（无需 Tavily）；如填写 Tavily / Serper / Jina，则优先使用对应外部后端（适合海外/英文检索），失败时自动回退。'
   }
 }
 if ($('provider')) $('provider').addEventListener('change', syncProviderUi)

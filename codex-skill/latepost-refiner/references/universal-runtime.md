@@ -20,7 +20,7 @@ npm run web
 ```
 
 Open the printed `http://127.0.0.1:<port>` URL. The UI has:
-- Two key fields: required `DEEPSEEK_API_KEY` and recommended `TAVILY_API_KEY`.
+- Key fields: required `DEEPSEEK_API_KEY` (also powers DeepSeek's built-in Search/Fetch/OCR/ASR APIs) and optional override keys (`TAVILY_API_KEY` / `SERPER_API_KEY` / `JINA_API_KEY`).
 - File upload for `.txt`, `.md`, `.docx`, `.pptx`, `.xlsx`, `.pdf`.
 - Scope checkboxes: `refine` (always on), plus `logic` / `summary` / `timeline`.
 - Verify depth: `key` (default) / `deep` / `none`.
@@ -30,7 +30,7 @@ API keys are used in memory for the local run; do not write them to output files
 
 ## CLI
 
-The profile is fixed: mechanical stages (scout, verify, dedup) run `deepseek-v4-flash`; judgment stages (refine, repair, logic, summary, timeline) run `deepseek-v4-pro`. `run.json` records the complete effective stage routing.
+The profile is fixed: mechanical stages (scout, verify, dedup) run `deepseek-flash` (DeepSeek-V4.1-Flash-1214; legacy `deepseek-v4-flash` is normalized to `deepseek-flash`); judgment stages (refine, repair, logic, summary, timeline) run `deepseek-v4-pro`. `run.json` records the complete effective stage routing.
 
 ```bash
 node universal/cli.js \
@@ -46,7 +46,7 @@ node universal/cli.js \
 Useful flags:
 - `--background-file <路径>` to read a long background from a file instead of inline text
 - `--heading-policy none|keep|regenerate` (default `none`)
-- `--verify key|deep|none` (default `key`) — use `none` to skip web verification when neither `TAVILY_API_KEY` nor `SERPER_API_KEY` is set
+- `--verify key|deep|none` (default `key`) — use `none` to intentionally skip web verification (otherwise DeepSeek uses its own Search API with `DEEPSEEK_API_KEY`, or Tavily/Serper when set)
 - `--chunk speed|cost|off` (default `cost`) — long files auto-chunk at speaker-turn boundaries regardless, to stop the DeepSeek models from silently compressing them; `speed` additionally parallelizes big files for faster multi-file batches; `off` disables all chunking, including the automatic kind
 - `--chunk-size <N>` — explicit chunk target in 正文字数 (≥2000), overrides the automatic budget
 - `--fresh` to ignore an existing `校对表.md` and rebuild from zero
@@ -60,13 +60,13 @@ Run `node universal/cli.js --help` for the complete, current flag list — treat
 
 ## Environment
 
-- `DEEPSEEK_API_KEY` — required. DeepSeek's API key; used for every stage.
-- `TAVILY_API_KEY` — recommended default search backend for standard/deep web verification and the timeline stage.
-- `SERPER_API_KEY` — optional experimental alternate when Tavily is not configured.
-- `JINA_API_KEY` — optional bearer token for Jina Reader. `web_fetch` tries Jina Reader first and then the SSRF-guarded local extractor; public Reader and the safe local fallback remain available without it, and the token is never persisted.
-  Without a search key on DeepSeek (or when running offline), online stages degrade with visible unresolved warnings; refine itself never goes online. Pass `--verify none` when intentionally running offline.
+- `DEEPSEEK_API_KEY` — required. DeepSeek's API key; used for every stage as well as the default DeepSeek Search & Fetch APIs (`$0.75 / 1,000` successful requests), OCR API (`.pdf`/`.doc`/`.ppt`/`.pptx`), and ASR API (≤8 MiB / ≤120s 16-bit PCM WAV or Ogg Opus; longer audio or other formats auto-segment via `ffmpeg`, without speaker diarization).
+- `TAVILY_API_KEY` — optional override to prefer Tavily search (e.g., for English/overseas sources); falls back automatically on failure.
+- `SERPER_API_KEY` — optional override when Tavily is not configured; falls back to DeepSeek Search API on failure.
+- `JINA_API_KEY` — optional bearer token to prefer Jina Reader over DeepSeek Fetch API. Without it, `web_fetch` tries DeepSeek Fetch API → public Jina Reader → the SSRF-guarded local extractor, and the token is never persisted.
+  When no search key is available at all (or when running offline), online stages (`verify` and `timeline`) still execute degraded offline with unresolved warnings; refine itself never goes online. Pass `--verify none` when intentionally running offline.
 
-Each job permits at most 100 unique search queries. `run.json` records search/fetch calls, cache hits, HTTP attempts, billed Serper responses, Jina usage tokens, fallbacks, and failures without recording credentials. The per-run JSONL log keeps model cost in `estCost`, Serper cost in `searchEstCost`, Jina Reader cost in `fetchEstCost`, and combines all three in `totalEstCost`.
+Each job permits at most 100 unique search queries. `run.json` records search/fetch calls, cache hits, HTTP attempts, billed search responses, DeepSeek Fetch successes, Jina usage tokens, fallbacks, and failures without recording credentials. The per-run JSONL log records model cost in `estCost` (peak/off-peak UTC pricing), search cost in `searchEstCost`, fetch/reader cost in `readerEstCost`, optional OCR/ASR cost in `mediaEstCost`, and combines them in `totalEstCost`.
 
 ⚠ DeepSeek is operated by a China-based company: full transcript text is transmitted to its servers and subject to local regulation, including content review. Avoid this edition for sensitive-topic interviews or ones needing source protection.
 

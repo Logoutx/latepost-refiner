@@ -20,8 +20,10 @@ export const HELP_TEXT = `latepost-refiner — 访谈转录精校流水线（Uni
   latepost-refiner --files <文件...> --topic <主题> --date <YYYY-MM> [选项]
 
 必填:
-  --files <路径...>      一或多份转录（.txt/.md/.srt/.docx/.pptx/.xlsx/.pdf；Gemini 版额外支持
-                         .mp3/.m4a/.wav/.ogg/.flac/.aac/.webm 音频直转精校，且 .pdf 免装转换器直读）
+  --files <路径...>      一或多份转录（.txt/.md/.srt/.docx/.doc/.pptx/.ppt/.xlsx/.pdf 与音频）；
+                         Gemini 版支持各类音频原生直转（含说话人区分）及 .pdf 免装转换器直读；
+                         DeepSeek 版支持官方 OCR API（.pdf/.doc/.ppt/.pptx）与 ASR API（≤8 MiB/120s
+                         16-bit PCM .wav 或 Ogg Opus .ogg；装 ffmpeg 后自动转码分段，无说话人分离）
   --topic <主题>         公司/人物主题（用于交付物文件名）
 
 引擎与性能:
@@ -65,10 +67,10 @@ export const HELP_TEXT = `latepost-refiner — 访谈转录精校流水线（Uni
 
 密钥（环境变量，或仓库根目录 .env）:
   GEMINI_API_KEY         Gemini 版必填——内置 Google Search Grounding + URL Context，无需 Tavily/Serper/Jina
-  DEEPSEEK_API_KEY       DeepSeek 版必填——精校全程使用
-  TAVILY_API_KEY         DeepSeek 版建议——标准/深度核实与时间线的默认联网搜索用（Gemini 版不需要）
-  SERPER_API_KEY         可选实验——DeepSeek 版未设 Tavily 时使用的搜索后端
-  JINA_API_KEY           可选实验——Jina Reader key；未设仍可调用公开 Reader，失败后走本地安全抓取
+  DEEPSEEK_API_KEY       DeepSeek 版必填——精校全程及默认 Search/Fetch/OCR/ASR 工具 API 共用（免 Tavily）
+  TAVILY_API_KEY         可选——DeepSeek 版优先覆盖搜索后端（适合英文/海外信源；失败时自动回退）
+  SERPER_API_KEY         可选——DeepSeek 版未设 Tavily 时的优先覆盖搜索后端（失败时回退 DeepSeek Search）
+  JINA_API_KEY           可选——DeepSeek 版设为首选网页正文提取器；未设时默认先走 DeepSeek Fetch，再回退 Jina/本地安全抓取
   ⚠ 信源提示            Gemini Paid Tier 承诺不用于模型训练且无境内审查；Gemini 免费档数据可能用于产品改进。
                          DeepSeek 由中国境内公司运营，全文受当地法规与内容审查约束，涉敏感话题请慎用。
 `

@@ -721,6 +721,7 @@ export function buildRunManifest(result = {}, context = {}) {
     speaker: manifestSpeakerTrace(result),
     webTelemetry: result.webTelemetry || null,
     ...(result.groundingTelemetry ? { groundingTelemetry: result.groundingTelemetry } : {}),
+    ...(result.mediaTelemetry ? { mediaTelemetry: result.mediaTelemetry } : {}),
     ...(result.resumed && ((result.resumed.scoutReused || []).length || (result.resumed.refinedReused || []).length) ? { resumed: result.resumed } : {}),
     // P1: derivative-attribution audit of 时间线/总结 (fabricated 访谈 figures → hard; public·待核 / unlabeled → soft).
     derivativeAudit: result.derivativeAudit ? {

@@ -64,7 +64,7 @@ async function main() {
     topic,
     background: readText(args['background-file']),
     catalog: readCatalog(args.catalog),
-    model: 'deepseek-v4-flash',
+    model: 'haiku',
   })
   process.stdout.write(JSON.stringify({
     schemaVersion: 1,

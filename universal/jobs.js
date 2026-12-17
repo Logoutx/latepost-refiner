@@ -116,12 +116,13 @@ export function loadDotEnv(filePath = path.join(REPO_ROOT, '.env'), env = proces
 loadDotEnv()
 loadDotEnv(path.join(process.cwd(), '.env')) // also pick up a .env beside a launched binary
 
-export const CONVERT_EXT = new Set(['.docx', '.pptx', '.xlsx', '.pdf'])
+export const CONVERT_EXT = new Set(['.docx', '.doc', '.pptx', '.ppt', '.xlsx', '.pdf'])
 export const HEADING_RE = /^(#{1,3}\s|【.+】\s*$|第[一二三四五六七八九十0-9]+[、.．]\s*\S)/m
 // Strip a leading date prefix (2025-02-21_ / 2025-02-21 ) from a filename stem for the title.
 export const deriveTitle = (src) => path.basename(src, path.extname(src)).replace(/^\d{4}-\d{2}-\d{2}[_\s]+/, '').trim()
+const DEFAULT_OCR_FALLBACK_EXT = new Set(['.pdf'])
 
-export async function convertToMarkdown(src, workDir, { mediaTranscriber, topic, background, onNotice } = {}) {
+export async function convertToMarkdown(src, workDir, { mediaTranscriber, mediaLabel = 'Gemini', ocrFallbackExts = DEFAULT_OCR_FALLBACK_EXT, topic, background, onNotice } = {}) {
   const ext = path.extname(src).toLowerCase()
   if (ext === '.srt') {
     fs.mkdirSync(workDir, { recursive: true })
@@ -132,11 +133,11 @@ export async function convertToMarkdown(src, workDir, { mediaTranscriber, topic,
   }
   if (AUDIO_EXT.has(ext)) {
     if (typeof mediaTranscriber !== 'function') {
-      throw new Error(`无法直接转写音频 ${path.basename(src)}：音频原生直转精校需要 Gemini 引擎（请使用 --provider gemini 并配置 GEMINI_API_KEY，或先将音频转为 .txt/.md/.srt）。`)
+      throw new Error(`无法直接转写音频 ${path.basename(src)}：当前引擎不支持音频直转（请使用 Gemini（--provider gemini 并配置 GEMINI_API_KEY）或配置了 DEEPSEEK_API_KEY 的 DeepSeek 引擎，或先将音频转为 .txt/.md/.srt）。`)
     }
     fs.mkdirSync(workDir, { recursive: true })
     const dest = path.join(workDir, path.basename(src, ext) + '.md')
-    if (onNotice) onNotice(`多模态音频直转：正在用 Gemini 逐字转写 ${path.basename(src)}…`)
+    if (onNotice) onNotice(`音频直转：正在用 ${mediaLabel} 转写 ${path.basename(src)}…`)
     const md = await mediaTranscriber(src, { topic, background, label: 'audio-transcribe' })
     fs.writeFileSync(dest, `${String(md || '').trim()}\n`, 'utf8')
     return dest
@@ -155,21 +156,21 @@ export async function convertToMarkdown(src, workDir, { mediaTranscriber, topic,
     fs.writeFileSync(dest, md, 'utf8')
     return dest
   } catch (e) {
-    if (ext === '.pdf' && typeof mediaTranscriber === 'function') {
-      if (onNotice) onNotice(`多模态 PDF 直读：未检测到 markitdown，改用 Gemini 原生提取 ${path.basename(src)}…`)
-      const md = await mediaTranscriber(src, { topic, background, label: 'pdf-extract' })
+    if (ocrFallbackExts && ocrFallbackExts.has(ext) && typeof mediaTranscriber === 'function') {
+      if (onNotice) onNotice(`文档直读：未检测到 markitdown，改用 ${mediaLabel} 提取 ${path.basename(src)}…`)
+      const md = await mediaTranscriber(src, { topic, background, label: ext === '.pdf' ? 'pdf-extract' : 'doc-ocr' })
       fs.writeFileSync(dest, `${String(md || '').trim()}\n`, 'utf8')
       return dest
     }
-    throw new Error(`无法转换 ${path.basename(src)} → markdown：.pptx/.xlsx/.pdf 需要 markitdown（跑一次 scripts/setup-converters.sh 装好，或 pipx install markitdown，置于 PATH；使用 Gemini 引擎时 .pdf 可免装转换器直读）；.docx 已内置 mammoth、无需外部工具。原始错误：${e.message}`)
+    throw new Error(`无法转换 ${path.basename(src)} → markdown：.doc/.ppt/.pptx/.xlsx/.pdf 需要 markitdown（跑一次 scripts/setup-converters.sh 装好，或 pipx install markitdown，置于 PATH；Gemini 引擎可免装转换器直读 .pdf，DeepSeek 引擎可走 OCR API 直读 .pdf/.doc/.ppt/.pptx）；.docx 已内置 mammoth、无需外部工具。原始错误：${e.message}`)
   }
 }
 
 // Build one file entry from a source path (convert, count lines/bytes, detect headings,
 // derive title / subtitle / outPath). Returns { entry, hasHeadings, headingWarning }.
-export async function prepareFile(src, { topic, date, headingPolicy, outputDir, workDir, background, mediaTranscriber, onNotice }) {
+export async function prepareFile(src, { topic, date, headingPolicy, outputDir, workDir, background, mediaTranscriber, mediaLabel, ocrFallbackExts, onNotice }) {
   const ext = path.extname(src).toLowerCase()
-  const mdPath = await convertToMarkdown(src, workDir, { mediaTranscriber, topic, background, onNotice })
+  const mdPath = await convertToMarkdown(src, workDir, { mediaTranscriber, mediaLabel, ocrFallbackExts, topic, background, onNotice })
   const content = fs.readFileSync(mdPath, 'utf8')
   const sourceKind = ext === '.srt' ? 'srt' : (AUDIO_EXT.has(ext) ? 'audio' : 'text')
   const lines = content.split('\n').length
@@ -249,7 +250,7 @@ export function selectEngine({
   provider, geminiProfile = 'balanced', useNativeSearch,
   concurrency, apiKey, geminiKey, tavilyKey, serperKey, jinaKey,
   filePolicy, env = process.env, onPhase, onLog, onToolEvent, onAgentEvent,
-  searchFn, fetchImpl, localFetchFn, dnsLookup,
+  searchFn, fetchImpl, localFetchFn, dnsLookup, runFfmpeg,
 } = {}) {
   const chosen = resolveProvider({ provider, apiKey, geminiKey, env })
   if (chosen === 'gemini') {
@@ -288,9 +289,9 @@ export function selectEngine({
       tavilyApiKey: tavilyKey || env.TAVILY_API_KEY,
       searchApiKey: serperKey || env.SERPER_API_KEY,
       readerApiKey: jinaKey || env.JINA_API_KEY,
-      concurrency, filePolicy, onPhase, onLog, onToolEvent, onAgentEvent, searchFn, fetchImpl, localFetchFn, dnsLookup,
+      concurrency, filePolicy, onPhase, onLog, onToolEvent, onAgentEvent, searchFn, fetchImpl, localFetchFn, dnsLookup, runFfmpeg,
     }),
-    info: { label: 'DeepSeek', baseURL: DEEPSEEK_BASE_URL, keyVar: 'DEEPSEEK_API_KEY' },
+    info: { label: 'DeepSeek', baseURL: DEEPSEEK_BASE_URL, keyVar: 'DEEPSEEK_API_KEY', hasDeepSeekWeb: true },
   }
 }
 
@@ -546,12 +547,12 @@ ${RULES}
 完成后只返回一行：已写回 <path>；修复策略=<rerun_from_source|full_cleanup|targeted_repair>；备注=<一句话>。`
 }
 
-async function prepareInputFile(f, { topic, date, headingPolicy, outputDir, uploadDir, convertedDir, background, mediaTranscriber, onNotice }) {
+async function prepareInputFile(f, { topic, date, headingPolicy, outputDir, uploadDir, convertedDir, background, mediaTranscriber, mediaLabel, ocrFallbackExts, onNotice }) {
   if (f && typeof f.path === 'string' && f.path.trim()) {
     const src = path.resolve(f.path)
     if (!fs.existsSync(src)) throw new JobConfigError(`找不到文件 ${src}`)
     try {
-      return await prepareFile(src, { topic, date, headingPolicy, outputDir, workDir: convertedDir, background, mediaTranscriber, onNotice })
+      return await prepareFile(src, { topic, date, headingPolicy, outputDir, workDir: convertedDir, background, mediaTranscriber, mediaLabel, ocrFallbackExts, onNotice })
     } catch (e) {
       throw new JobConfigError(e.message)
     }
@@ -561,7 +562,7 @@ async function prepareInputFile(f, { topic, date, headingPolicy, outputDir, uplo
     const src = path.join(uploadDir, path.basename(f.name))
     fs.writeFileSync(src, Buffer.from(f.base64 || '', 'base64'))
     try {
-      return await prepareFile(src, { topic, date, headingPolicy, outputDir, workDir: uploadDir, background, mediaTranscriber, onNotice })
+      return await prepareFile(src, { topic, date, headingPolicy, outputDir, workDir: uploadDir, background, mediaTranscriber, mediaLabel, ocrFallbackExts, onNotice })
     } catch (e) {
       throw new JobConfigError(e.message)
     }
@@ -641,17 +642,25 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
           }
         },
         onAgentEvent: (event) => trace.agent(event),
-        searchFn: params.searchFn, fetchImpl: params.fetchImpl, localFetchFn: params.localFetchFn, dnsLookup: params.dnsLookup,
+        searchFn: params.searchFn, fetchImpl: params.fetchImpl, localFetchFn: params.localFetchFn, dnsLookup: params.dnsLookup, runFfmpeg: params.runFfmpeg,
       })
       return sel
     } catch (e) {
       throw new JobConfigError(e.message)
     }
   }
-  const lazyMediaTranscriber = (resolvedProvider === 'gemini' || (params.__engine && typeof params.__engine.transcribeMedia === 'function'))
+  const mediaProvider = params.__engine ? (params.__engine.provider || null) : resolvedProvider
+  const hasMediaTranscriber = params.__engine
+    ? typeof params.__engine.transcribeMedia === 'function'
+    : (resolvedProvider === 'gemini' || resolvedProvider === 'deepseek')
+  const mediaLabel = mediaProvider === 'deepseek' ? 'DeepSeek OCR/ASR' : 'Gemini'
+  const ocrFallbackExts = mediaProvider === 'deepseek'
+    ? new Set(['.pdf', '.doc', '.ppt', '.pptx'])
+    : DEFAULT_OCR_FALLBACK_EXT
+  const lazyMediaTranscriber = hasMediaTranscriber
     ? async (filePath, opts) => {
         const s = ensureEngine()
-        if (typeof s.engine.transcribeMedia !== 'function') throw new Error('当前引擎不支持多模态媒体直转')
+        if (typeof s.engine.transcribeMedia !== 'function') throw new Error('当前引擎不支持多模态/OCR/ASR 媒体直转')
         return await s.engine.transcribeMedia(filePath, opts)
       }
     : null
@@ -662,7 +671,7 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
   for (const f of files) {
     const prepared = await prepareInputFile(f, {
       topic, date, headingPolicy, outputDir: outDir, uploadDir, convertedDir,
-      background, mediaTranscriber: lazyMediaTranscriber, onNotice: notice,
+      background, mediaTranscriber: lazyMediaTranscriber, mediaLabel, ocrFallbackExts, onNotice: notice,
     })
     if (!prepared) continue
     const { entry, headingWarning, speakerShape } = prepared
@@ -690,14 +699,33 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     notice(`沿用既有校对表：${priorSource}`)
   }
 
-  // 3. engine: injected (tests), Gemini (@google/genai + native Google Search Grounding), or DeepSeek (Tavily/Serper/Jina).
+  // 3. engine: injected (tests), Gemini (@google/genai + native Google Search Grounding), or DeepSeek (Tavily/Serper → DeepSeek Search/Fetch).
   const filePolicy = buildFilePolicy({ outputDir: outDir, skillDir: resolvedSkillDir, files: fileEntries, topic, scope })
   sel = ensureEngine(filePolicy)
+  const hasTavily = Boolean(tavilyKey || process.env.TAVILY_API_KEY)
+  const hasSerper = Boolean(serperKey || process.env.SERPER_API_KEY)
+  const hasJina = Boolean(jinaKey || process.env.JINA_API_KEY)
+  const hasDeepSeekWeb = Boolean(sel.provider === 'deepseek' && (sel.info?.hasDeepSeekWeb || sel.engine?.hasDeepSeekWeb))
+  const searchProvider = (sel.provider === 'gemini' && sel.engine.nativeSearch)
+    ? 'google-grounding'
+    : (hasTavily ? 'tavily' : (hasSerper ? 'serper' : (hasDeepSeekWeb ? 'deepseek-search' : null)))
+  const fetchProvider = (sel.provider === 'gemini' && sel.engine.nativeSearch)
+    ? 'google-url-context'
+    : (hasDeepSeekWeb
+        ? (hasJina ? 'jina-reader+deepseek-fetch+local-fallback' : 'deepseek-fetch+jina-reader+local-fallback')
+        : 'jina-reader+local-fallback')
   if (sel.provider === 'deepseek') {
-    notice(`provider=${sel.provider}（${sel.info.label}）· baseURL=${sel.info.baseURL} · key=${sel.info.keyVar}`)
+    const searchDesc = searchProvider === 'deepseek-search'
+      ? 'DeepSeek Search/Fetch API（复用 DEEPSEEK_API_KEY，免 Tavily）'
+      : searchProvider === 'tavily'
+        ? `Tavily${hasDeepSeekWeb ? '（主）+ DeepSeek Search（备）' : ''}`
+        : searchProvider === 'serper'
+          ? `Serper${hasDeepSeekWeb ? '（主）+ DeepSeek Search（备）' : ''}`
+          : '未配置（降级不联网）'
+    notice(`provider=${sel.provider}（${sel.info.label}）· search=${searchDesc} · baseURL=${sel.info.baseURL} · key=${sel.info.keyVar}`)
     notice(`⚠ ${SOURCE_PROTECTION_NOTE}`)
-    if (!(tavilyKey || process.env.TAVILY_API_KEY || serperKey || process.env.SERPER_API_KEY) && (scope.includes('timeline') || verifyDepth !== 'none')) {
-      notice('提示：未设 TAVILY_API_KEY 或 SERPER_API_KEY——联网核实/时间线将降级为不联网（refine 不受影响）。')
+    if (!searchProvider && (scope.includes('timeline') || verifyDepth !== 'none')) {
+      notice('提示：未设 TAVILY_API_KEY、SERPER_API_KEY 或 DEEPSEEK_API_KEY——联网核实/时间线将降级为不联网（refine 不受影响）。')
     }
   } else if (sel.provider === 'gemini') {
     notice(`provider=${sel.provider}（${sel.info.label}）· search=${sel.info.nativeSearch ? 'Google Search Grounding（内置，免 Tavily）' : '外部搜索'} · key=${sel.info.keyVar}`)
@@ -1160,12 +1188,6 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     stitch: stitchRefineParts,
   }
 
-  const searchProvider = (sel.provider === 'gemini' && sel.engine.nativeSearch)
-    ? 'google-grounding'
-    : ((tavilyKey || process.env.TAVILY_API_KEY) ? 'tavily' : ((serperKey || process.env.SERPER_API_KEY) ? 'serper' : null))
-  const fetchProvider = (sel.provider === 'gemini' && sel.engine.nativeSearch)
-    ? 'google-url-context'
-    : 'jina-reader+local-fallback'
   const A = {
     topic, date, background, outputDir: outDir,
     skillDir: resolvedSkillDir,
@@ -1244,6 +1266,8 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     const executionFailures = [...engineFailures, ...contractFailures]
     const webTelemetry = typeof sel.engine.webTelemetry === 'function' ? sel.engine.webTelemetry() : null
     const groundingTelemetry = typeof sel.engine.groundingTelemetry === 'function' ? sel.engine.groundingTelemetry() : null
+    const rawMediaTelemetry = typeof sel.engine.mediaTelemetry === 'function' ? sel.engine.mediaTelemetry() : null
+    const mediaTelemetry = rawMediaTelemetry && (rawMediaTelemetry.ocrCalls || rawMediaTelemetry.asrCalls) ? rawMediaTelemetry : null
     const resumed = checkpoint.resumed()
     const executionFailed = !!r.error || (r.failed || []).length > 0
     const primaryFailure = executionFailed
@@ -1270,7 +1294,7 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
       // 只有开了 --dev-trace 才有这一项；默认运行的 run.json 与之前逐字节一致。
       ...(speakerTrace.enabled ? { devTrace: { eventsPath: speakerTrace.eventsPath, summaryPath: speakerTrace.summaryPath } } : {}),
     }
-    const result = { ...r, speakerOutputNormalizations: speakerOutputEnforcements, transcriptMetadata, audit, logicAudit, logicFailed, derivativeAudit, qualityRepair: qualityRepairResult(r), execution, escalation: null, glossaryLint, crossFileConflicts, annotations, anchors, outputDir: outDir, glossaryPath: wroteGlossary ? glossaryPath : null, priorGlossaryPath: priorGlossaryText ? glossaryPath : null, provider: sel.provider, providerInfo: sel.info, modelRouting: effectiveModels, webTelemetry, groundingTelemetry, resumed, warnings, usage, startedAt, finishedAt, durationMs }
+    const result = { ...r, speakerOutputNormalizations: speakerOutputEnforcements, transcriptMetadata, audit, logicAudit, logicFailed, derivativeAudit, qualityRepair: qualityRepairResult(r), execution, escalation: null, glossaryLint, crossFileConflicts, annotations, anchors, outputDir: outDir, glossaryPath: wroteGlossary ? glossaryPath : null, priorGlossaryPath: priorGlossaryText ? glossaryPath : null, provider: sel.provider, providerInfo: sel.info, modelRouting: effectiveModels, webTelemetry, groundingTelemetry, ...(mediaTelemetry ? { mediaTelemetry } : {}), resumed, warnings, usage, startedAt, finishedAt, durationMs }
     const artifacts = writeRunArtifacts(result, {
       A,
       outputDir: outDir,
@@ -1293,7 +1317,7 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     let runLog = null
     if (params.runLog !== false) {
       const runLogModels = (sel.provider === 'deepseek' || sel.provider === 'gemini') ? effectiveModels : null
-      const entry = buildRunLogEntry({ params, result, provider: sel.provider, models: runLogModels, webTelemetry, groundingTelemetry, searchProvider: A.searchProvider })
+      const entry = buildRunLogEntry({ params, result, provider: sel.provider, models: runLogModels, webTelemetry, groundingTelemetry, mediaTelemetry, searchProvider: A.searchProvider })
       const logRes = appendRunLog(entry, { logPath: params.runLogPath })
       if (logRes.ok) runLog = { path: logRes.path, lineCount: logRes.lineCount }
       else notice(`警告：运行日志写入失败：${logRes.error}`)
