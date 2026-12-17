@@ -63,9 +63,8 @@ Run `node universal/cli.js --help` for the complete, current flag list — treat
 - `DEEPSEEK_API_KEY` — required. DeepSeek's API key; used for every stage.
 - `TAVILY_API_KEY` — recommended default search backend for standard/deep web verification and the timeline stage.
 - `SERPER_API_KEY` — optional experimental alternate when Tavily is not configured.
-- `JINA_API_KEY` — optional experimental Reader authentication; public Reader and the safe local fallback remain available without it.
-  Without either search key, online stages degrade with visible unresolved warnings; refine itself never goes online. Pass `--verify none` when intentionally running offline.
-- `JINA_API_KEY` — optional bearer token for Jina Reader. `web_fetch` tries Jina Reader first and then the SSRF-guarded local extractor; the token is never persisted.
+- `JINA_API_KEY` — optional bearer token for Jina Reader. `web_fetch` tries Jina Reader first and then the SSRF-guarded local extractor; public Reader and the safe local fallback remain available without it, and the token is never persisted.
+  Without a search key on DeepSeek (or when running offline), online stages degrade with visible unresolved warnings; refine itself never goes online. Pass `--verify none` when intentionally running offline.
 
 Each job permits at most 100 unique search queries. `run.json` records search/fetch calls, cache hits, HTTP attempts, billed Serper responses, Jina usage tokens, fallbacks, and failures without recording credentials. The per-run JSONL log keeps model cost in `estCost`, Serper cost in `searchEstCost`, Jina Reader cost in `fetchEstCost`, and combines all three in `totalEstCost`.
 

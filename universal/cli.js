@@ -14,14 +14,21 @@ export { deriveTitle, HEADING_RE } from './jobs.js'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '..')
 
-export const HELP_TEXT = `latepost-refiner — 访谈转录精校流水线（DeepSeek 版）
+export const HELP_TEXT = `latepost-refiner — 访谈转录精校流水线（Universal API 版：支持 Gemini / DeepSeek）
 
 用法:
   latepost-refiner --files <文件...> --topic <主题> --date <YYYY-MM> [选项]
 
 必填:
-  --files <路径...>      一或多份转录（.txt/.md/.srt/.docx/.pptx/.xlsx/.pdf；srt/docx/pdf 自动转 md）
+  --files <路径...>      一或多份转录（.txt/.md/.srt/.docx/.pptx/.xlsx/.pdf；Gemini 版额外支持
+                         .mp3/.m4a/.wav/.ogg/.flac/.aac/.webm 音频直转精校，且 .pdf 免装转换器直读）
   --topic <主题>         公司/人物主题（用于交付物文件名）
+
+引擎与性能:
+  --provider <名>        gemini | deepseek（留空自动识别：仅设 GEMINI_API_KEY 走 Gemini，否则走 DeepSeek）
+  --profile <档>         Gemini 模型档位：balanced（默认，3.8-flash + 4-hydrogen）| flagship（4-neon）| lite（3.5-flash-lite + 3.8-flash）
+  --resume               断点续跑：按源文与校对表哈希跳过已通过审计的侦察/精校阶段，也支持直接补跑总结/时间线/逻辑稿
+  --no-direct            关闭 API 单轮直通快路径，回退传统多轮 Read/Write 工具循环（仅排查用）
 
 常用:
   --out <目录>           输出根目录（默认 ~/Downloads/<主题>）
@@ -45,7 +52,7 @@ export const HELP_TEXT = `latepost-refiner — 访谈转录精校流水线（Dee
   --skill-dir <目录>     references/ 所在目录（默认仓库 claude-code-skill/）
   --prior-glossary <路径> 外部校对表作为往次记忆种子（默认自动读 <输出>/校对表.md；累积仍写回 <输出>/校对表.md）
   --concurrency <N>      并发上限（默认 min(16, 核数-2)）
-  --fresh                忽略既有 校对表.md，从零重建
+  --fresh                忽略既有 校对表.md 与断点缓存，从零重建
   --no-annotate          检出内容缺口时不往成稿里插「内容缺口」标记（默认会插，便于读者看到缺失）
   --no-anchors           不往成稿各小节插源锚点注释（默认会插：<!-- 源 L25-L38 · 08:00-12:05 -->，
                          渲染不可见；引文可循此跳回源文件行号与录音时间）
@@ -57,12 +64,13 @@ export const HELP_TEXT = `latepost-refiner — 访谈转录精校流水线（Dee
                          的 auditFailed 与 derivativesSkipped 字段逐份核对。逻辑稿自身审计失败不能用此参数豁免
 
 密钥（环境变量，或仓库根目录 .env）:
-  DEEPSEEK_API_KEY       必填——DeepSeek 的 API key，精校全程使用
-  TAVILY_API_KEY         建议——标准/深度核实与时间线的默认联网搜索用
-  SERPER_API_KEY         可选实验——未设 Tavily 时使用的搜索后端
+  GEMINI_API_KEY         Gemini 版必填——内置 Google Search Grounding + URL Context，无需 Tavily/Serper/Jina
+  DEEPSEEK_API_KEY       DeepSeek 版必填——精校全程使用
+  TAVILY_API_KEY         DeepSeek 版建议——标准/深度核实与时间线的默认联网搜索用（Gemini 版不需要）
+  SERPER_API_KEY         可选实验——DeepSeek 版未设 Tavily 时使用的搜索后端
   JINA_API_KEY           可选实验——Jina Reader key；未设仍可调用公开 Reader，失败后走本地安全抓取
-  ⚠ 信源提示            DeepSeek 由中国境内公司运营，转录全文会传输至其服务器处理并受当地法规约束（含内容审查）。
-                         涉敏感话题或需保护信源的访谈请慎用。
+  ⚠ 信源提示            Gemini Paid Tier 承诺不用于模型训练且无境内审查；Gemini 免费档数据可能用于产品改进。
+                         DeepSeek 由中国境内公司运营，全文受当地法规与内容审查约束，涉敏感话题请慎用。
 `
 
 // ---------- argv ----------
@@ -70,7 +78,7 @@ export const HELP_TEXT = `latepost-refiner — 访谈转录精校流水线（Dee
 export function parseArgs(argv) {
   const out = { files: [] }
   const variadic = { '--files': 'files' }
-  const booleans = { '--fresh': 'fresh', '--no-annotate': 'noAnnotate', '--no-anchors': 'noAnchors', '--no-run-log': 'noRunLog', '--allow-audit-fail': 'allowAuditFail', '--dev-trace': 'devTrace', '--help': 'help', '-h': 'help' }
+  const booleans = { '--fresh': 'fresh', '--resume': 'resume', '--no-direct': 'noDirect', '--no-annotate': 'noAnnotate', '--no-anchors': 'noAnchors', '--no-run-log': 'noRunLog', '--allow-audit-fail': 'allowAuditFail', '--dev-trace': 'devTrace', '--help': 'help', '-h': 'help' }
   const aliases = {
     '--out': 'outputDir', '--outputDir': 'outputDir', '--output-dir': 'outputDir',
     '--skill-dir': 'skillDir', '--skillDir': 'skillDir',
@@ -79,11 +87,12 @@ export function parseArgs(argv) {
     '--metadata-catalog': 'metadataCatalogPath',
     '--internal-directory': 'internalDirectoryPath',
     '--chunk': 'chunkMode', '--chunk-size': 'chunkSize', '--prior-glossary': 'priorGlossaryPath',
+    '--provider': 'provider', '--profile': 'geminiProfile', '--gemini-profile': 'geminiProfile',
   }
   let i = 0
   while (i < argv.length) {
     const tok = argv[i]
-    if (tok === '--models') throw new JobConfigError('DeepSeek 版使用固定模型，CLI 不支持 --models')
+    if (tok === '--models') throw new JobConfigError('各引擎使用固定模型分层，CLI 不支持 --models（Gemini 可用 --profile balanced|flagship|lite）')
     if (booleans[tok]) { out[booleans[tok]] = true; i++; continue }
     if (variadic[tok]) {
       const key = variadic[tok]; i++
@@ -155,7 +164,10 @@ export function buildRunParams(a, { env = process.env } = {}) {
   }
 
   return {
+    provider: a.provider || undefined,
+    geminiProfile: a.geminiProfile || undefined,
     apiKey: env.DEEPSEEK_API_KEY,
+    geminiKey: env.GEMINI_API_KEY,
     tavilyKey: env.TAVILY_API_KEY,
     serperKey: env.SERPER_API_KEY,
     jinaKey: env.JINA_API_KEY,
@@ -173,6 +185,8 @@ export function buildRunParams(a, { env = process.env } = {}) {
     chunkSize: parseChunkSize(a.chunkSize),   // --chunk-size <N>：显式每块目标字数，覆盖自动分段字数与 speed 计数（≥2000 整数）
 
     fresh: !!a.fresh,
+    resume: !!a.resume,
+    directMode: a.noDirect ? false : undefined,
     annotate: a.noAnnotate ? false : undefined,
     anchors: a.noAnchors ? false : undefined,   // default on: sections get invisible source anchors
     runLog: a.noRunLog ? false : undefined,     // default on: appends one line to ~/.config/latepost-refiner/runs.jsonl
@@ -271,7 +285,14 @@ export function printRunSummary(r) {
   console.error(`Run manifest：${r.manifestPath}`)
 
   const u = r.usage || { agents: 0, input: 0, output: 0, cacheRead: 0, failed: 0 }
-  console.error(`\n用量：${u.agents} 个代理调用${u.failed ? `（${u.failed} 失败）` : ''} · 输入 ${u.input.toLocaleString()} / 输出 ${u.output.toLocaleString()} tok · 缓存读 ${(u.cacheRead || 0).toLocaleString()}`)
+  const thoughtNote = u.thoughts ? `（含思考 ${u.thoughts.toLocaleString()}）` : ''
+  console.error(`\n用量：${u.agents} 个代理调用${u.failed ? `（${u.failed} 失败）` : ''} · 输入 ${u.input.toLocaleString()} / 输出 ${u.output.toLocaleString()}${thoughtNote} tok · 缓存读 ${(u.cacheRead || 0).toLocaleString()}`)
+  if (r.groundingTelemetry && r.groundingTelemetry.groundingCalls) {
+    console.error(`Google Search Grounding：${r.groundingTelemetry.groundingCalls} 次核实 · ${r.groundingTelemetry.webSearchQueries} 次检索 · ${r.groundingTelemetry.uniqueUrls} 个独立信源页面`)
+  }
+  if (r.resumed && ((r.resumed.scoutReused || []).length || (r.resumed.refinedReused || []).length)) {
+    console.error(`断点续跑：复用侦察 ${(r.resumed.scoutReused || []).length} 份 · 复用已过审精校 ${(r.resumed.refinedReused || []).length} 份`)
+  }
 
   if (r.runLog && r.runLog.path) console.error(`运行日志：已追加 ${r.runLog.path}（第 ${r.runLog.lineCount} 行）`)
 }

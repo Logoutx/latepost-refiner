@@ -18,10 +18,19 @@ import { EDITORIAL_RULES, RULES, SINGLE_FILE_GLOSSARY, PUBLICATION_BLOCK_GATES, 
 import { auditPairs, annotateFile, annotateAnchorsFile, auditGlossary, auditLogicFile, checkCrossFileClaims, parseGlossaryLite, normalizeSrtTranscript, auditDerivativeFile, normalizeQuoteStyleText } from '../scripts/audit_refined.mjs'
 import { summaryDeliverableName, timelineDeliverableName, turnIrV2PromptBlock } from '../core/prompts.js'
 import { makeDeepSeekEngine, DEEPSEEK_MODEL_IDS, DEEPSEEK_BASE_URL, SOURCE_PROTECTION_NOTE, resolveDeepSeekRouting } from '../engines/deepseek.js'
+import {
+  makeGeminiEngine,
+  GEMINI_MODEL_IDS,
+  GEMINI_PROFILES,
+  GEMINI_SOURCE_PROTECTION_NOTE,
+  GEMINI_MEDIA_MIME,
+  resolveGeminiRouting,
+} from '../engines/gemini.js'
 import { writeRunArtifacts } from './artifacts.js'
 import { buildRunLogEntry, appendRunLog } from './runlog.js'
 import { makeRunTrace } from './trace.js'
 import { makeSpeakerTrace } from './speaker-trace.js'
+import { createCheckpointCapabilities } from './checkpoint.js'
 import { extractTranscriptMetadata } from '../core/transcript-metadata.js'
 import {
   applySpeakerIdentityAssignments,
@@ -55,17 +64,37 @@ export class JobConfigError extends Error {
   }
 }
 
-const MODEL_VALUES = new Set(['haiku', 'sonnet', 'opus', ...DEEPSEEK_MODEL_IDS])
-export function normalizeModelOverrides(models) {
+const MODEL_VALUES = new Set(['haiku', 'sonnet', 'opus', ...DEEPSEEK_MODEL_IDS, ...GEMINI_MODEL_IDS])
+export const SUPPORTED_PROVIDERS = new Set(['deepseek', 'gemini'])
+export const AUDIO_EXT = new Set(Object.keys(GEMINI_MEDIA_MIME).filter((ext) => ext !== '.pdf'))
+
+export function normalizeModelOverrides(models, provider = null) {
   if (models == null) return {}
   if (!models || typeof models !== 'object' || Array.isArray(models)) throw new JobConfigError('models 必须是 stage→model 对象')
+  const allowed = provider === 'gemini'
+    ? new Set(['haiku', 'sonnet', 'opus', ...GEMINI_MODEL_IDS])
+    : provider === 'deepseek'
+      ? new Set(['haiku', 'sonnet', 'opus', ...DEEPSEEK_MODEL_IDS])
+      : MODEL_VALUES
   const out = {}
   for (const [stage, model] of Object.entries(models)) {
     if (!Object.hasOwn(DEFAULT_STAGE_MODELS, stage)) throw new JobConfigError(`未知模型阶段「${stage}」`)
-    if (!MODEL_VALUES.has(model)) throw new JobConfigError(`阶段 ${stage} 的模型「${model}」无效；仅支持 haiku/sonnet/opus 或 DeepSeek v4 flash/pro`)
+    if (!allowed.has(model)) throw new JobConfigError(`阶段 ${stage} 的模型「${model}」无效；仅支持 haiku/sonnet/opus 或对应引擎支持的模型 ID`)
     out[stage] = model
   }
   return out
+}
+
+export function resolveProvider({ provider, apiKey, geminiKey, env = process.env } = {}) {
+  const explicit = typeof provider === 'string' && provider.trim() ? provider.trim().toLowerCase() : null
+  if (explicit) {
+    if (!SUPPORTED_PROVIDERS.has(explicit)) throw new JobConfigError(`不支持的 provider「${provider}」；仅支持 gemini 或 deepseek`)
+    return explicit
+  }
+  if (geminiKey) return 'gemini'
+  if (apiKey || env.DEEPSEEK_API_KEY) return 'deepseek'
+  if (env.GEMINI_API_KEY) return 'gemini'
+  return 'deepseek'
 }
 
 export function loadDotEnv(filePath = path.join(REPO_ROOT, '.env'), env = process.env) {
@@ -92,13 +121,24 @@ export const HEADING_RE = /^(#{1,3}\s|【.+】\s*$|第[一二三四五六七八�
 // Strip a leading date prefix (2025-02-21_ / 2025-02-21 ) from a filename stem for the title.
 export const deriveTitle = (src) => path.basename(src, path.extname(src)).replace(/^\d{4}-\d{2}-\d{2}[_\s]+/, '').trim()
 
-export async function convertToMarkdown(src, workDir) {
+export async function convertToMarkdown(src, workDir, { mediaTranscriber, topic, background, onNotice } = {}) {
   const ext = path.extname(src).toLowerCase()
   if (ext === '.srt') {
     fs.mkdirSync(workDir, { recursive: true })
     const dest = path.join(workDir, path.basename(src, ext) + '.md')
     const normalized = normalizeSrtTranscript(fs.readFileSync(src, 'utf8'), { sourceFile: src })
     fs.writeFileSync(dest, normalized, 'utf8')
+    return dest
+  }
+  if (AUDIO_EXT.has(ext)) {
+    if (typeof mediaTranscriber !== 'function') {
+      throw new Error(`无法直接转写音频 ${path.basename(src)}：音频原生直转精校需要 Gemini 引擎（请使用 --provider gemini 并配置 GEMINI_API_KEY，或先将音频转为 .txt/.md/.srt）。`)
+    }
+    fs.mkdirSync(workDir, { recursive: true })
+    const dest = path.join(workDir, path.basename(src, ext) + '.md')
+    if (onNotice) onNotice(`多模态音频直转：正在用 Gemini 逐字转写 ${path.basename(src)}…`)
+    const md = await mediaTranscriber(src, { topic, background, label: 'audio-transcribe' })
+    fs.writeFileSync(dest, `${String(md || '').trim()}\n`, 'utf8')
     return dest
   }
   if (!CONVERT_EXT.has(ext)) return src // .txt / .md used as-is
@@ -115,16 +155,23 @@ export async function convertToMarkdown(src, workDir) {
     fs.writeFileSync(dest, md, 'utf8')
     return dest
   } catch (e) {
-    throw new Error(`无法转换 ${path.basename(src)} → markdown：.pptx/.xlsx/.pdf 需要 markitdown（跑一次 scripts/setup-converters.sh 装好，或 pipx install markitdown，置于 PATH）；.docx 已内置 mammoth、无需外部工具。原始错误：${e.message}`)
+    if (ext === '.pdf' && typeof mediaTranscriber === 'function') {
+      if (onNotice) onNotice(`多模态 PDF 直读：未检测到 markitdown，改用 Gemini 原生提取 ${path.basename(src)}…`)
+      const md = await mediaTranscriber(src, { topic, background, label: 'pdf-extract' })
+      fs.writeFileSync(dest, `${String(md || '').trim()}\n`, 'utf8')
+      return dest
+    }
+    throw new Error(`无法转换 ${path.basename(src)} → markdown：.pptx/.xlsx/.pdf 需要 markitdown（跑一次 scripts/setup-converters.sh 装好，或 pipx install markitdown，置于 PATH；使用 Gemini 引擎时 .pdf 可免装转换器直读）；.docx 已内置 mammoth、无需外部工具。原始错误：${e.message}`)
   }
 }
 
 // Build one file entry from a source path (convert, count lines/bytes, detect headings,
 // derive title / subtitle / outPath). Returns { entry, hasHeadings, headingWarning }.
-export async function prepareFile(src, { topic, date, headingPolicy, outputDir, workDir }) {
-  const mdPath = await convertToMarkdown(src, workDir)
+export async function prepareFile(src, { topic, date, headingPolicy, outputDir, workDir, background, mediaTranscriber, onNotice }) {
+  const ext = path.extname(src).toLowerCase()
+  const mdPath = await convertToMarkdown(src, workDir, { mediaTranscriber, topic, background, onNotice })
   const content = fs.readFileSync(mdPath, 'utf8')
-  const sourceKind = path.extname(src).toLowerCase() === '.srt' ? 'srt' : 'text'
+  const sourceKind = ext === '.srt' ? 'srt' : (AUDIO_EXT.has(ext) ? 'audio' : 'text')
   const lines = content.split('\n').length
   const bytes = Buffer.byteLength(content, 'utf8')
   const chars = contentLength(content)   // 正文字数 (汉字 + 英文词/数字)；文档长度以此衡量，行数仅供 Read 分页
@@ -195,12 +242,45 @@ export function repairCandidatePath(outputDir, file = {}, round = 1) {
   return path.join(path.resolve(outputDir), '.repair-candidates', `${title}.round-${Math.max(1, Number(round) || 1)}.md`)
 }
 
-// Build the DeepSeek engine — the only API provider the Universal edition supports. apiKey (if given)
-// overrides the env lookup: the web UI passes the key the user typed; the CLI passes nothing and falls
-// back to DEEPSEEK_API_KEY. Endpoint and the flash/pro model split are fixed inside makeDeepSeekEngine.
-export function selectEngine({ concurrency, apiKey, tavilyKey, serperKey, jinaKey, filePolicy, env = process.env, onPhase, onLog, onToolEvent, onAgentEvent, searchFn, fetchImpl, localFetchFn, dnsLookup } = {}) {
+// Build either the Gemini or DeepSeek API engine for the Universal edition.
+// Provider auto-detection keeps existing DeepSeek callers backward-compatible while letting users switch
+// cleanly with `provider: 'gemini'` (or simply setting GEMINI_API_KEY without DEEPSEEK_API_KEY).
+export function selectEngine({
+  provider, geminiProfile = 'balanced', useNativeSearch,
+  concurrency, apiKey, geminiKey, tavilyKey, serperKey, jinaKey,
+  filePolicy, env = process.env, onPhase, onLog, onToolEvent, onAgentEvent,
+  searchFn, fetchImpl, localFetchFn, dnsLookup,
+} = {}) {
+  const chosen = resolveProvider({ provider, apiKey, geminiKey, env })
+  if (chosen === 'gemini') {
+    const profile = GEMINI_PROFILES[geminiProfile] ? geminiProfile : 'balanced'
+    const key = geminiKey || apiKey || env.GEMINI_API_KEY
+    if (!key) throw new Error('未设 GEMINI_API_KEY（Google Gemini 的 API key）')
+    const nativeSearch = useNativeSearch !== undefined ? Boolean(useNativeSearch) : !searchFn
+    return {
+      provider: 'gemini',
+      profile,
+      engine: makeGeminiEngine({
+        apiKey: key,
+        profile,
+        useNativeSearch: nativeSearch,
+        tavilyApiKey: tavilyKey || env.TAVILY_API_KEY,
+        searchApiKey: serperKey || env.SERPER_API_KEY,
+        readerApiKey: jinaKey || env.JINA_API_KEY,
+        concurrency, filePolicy, onPhase, onLog, onToolEvent, onAgentEvent,
+        searchFn, fetchImpl, localFetchFn, dnsLookup,
+      }),
+      info: {
+        label: `Gemini (${profile})`,
+        profile,
+        baseURL: 'https://generativelanguage.googleapis.com',
+        keyVar: 'GEMINI_API_KEY',
+        nativeSearch,
+      },
+    }
+  }
   const key = apiKey || env.DEEPSEEK_API_KEY
-  if (!key) throw new Error('未设 DEEPSEEK_API_KEY（DeepSeek 的 API key）')
+  if (!key) throw new Error('未设 DEEPSEEK_API_KEY（DeepSeek 的 API key；或设 GEMINI_API_KEY 并使用 --provider gemini）')
   return {
     provider: 'deepseek',
     engine: makeDeepSeekEngine({
@@ -466,12 +546,12 @@ ${RULES}
 完成后只返回一行：已写回 <path>；修复策略=<rerun_from_source|full_cleanup|targeted_repair>；备注=<一句话>。`
 }
 
-async function prepareInputFile(f, { topic, date, headingPolicy, outputDir, uploadDir, convertedDir }) {
+async function prepareInputFile(f, { topic, date, headingPolicy, outputDir, uploadDir, convertedDir, background, mediaTranscriber, onNotice }) {
   if (f && typeof f.path === 'string' && f.path.trim()) {
     const src = path.resolve(f.path)
     if (!fs.existsSync(src)) throw new JobConfigError(`找不到文件 ${src}`)
     try {
-      return await prepareFile(src, { topic, date, headingPolicy, outputDir, workDir: convertedDir })
+      return await prepareFile(src, { topic, date, headingPolicy, outputDir, workDir: convertedDir, background, mediaTranscriber, onNotice })
     } catch (e) {
       throw new JobConfigError(e.message)
     }
@@ -481,7 +561,7 @@ async function prepareInputFile(f, { topic, date, headingPolicy, outputDir, uplo
     const src = path.join(uploadDir, path.basename(f.name))
     fs.writeFileSync(src, Buffer.from(f.base64 || '', 'base64'))
     try {
-      return await prepareFile(src, { topic, date, headingPolicy, outputDir, workDir: uploadDir })
+      return await prepareFile(src, { topic, date, headingPolicy, outputDir, workDir: uploadDir, background, mediaTranscriber, onNotice })
     } catch (e) {
       throw new JobConfigError(e.message)
     }
@@ -496,15 +576,21 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
   const startedAt = new Date(startedMs).toISOString()
   const notice = (msg) => { if (onNotice) onNotice(msg) }
   const {
-    apiKey, tavilyKey, serperKey, jinaKey, models,
+    provider, geminiProfile = 'balanced', useNativeSearch,
+    apiKey, geminiKey, tavilyKey, serperKey, jinaKey, models,
     files = [], topic = 'untitled', date = '', background = '',
     scope = ['refine'], verifyDepth = 'key', headingPolicy = 'none',
-    outputDir, fresh = false, concurrency,
+    outputDir, fresh = false, resume = false, directMode, concurrency,
     skillDir, refineMode, effort,
   } = params
-  const modelOverrides = normalizeModelOverrides(models)
+  const resolvedProvider = params.__engine
+    ? (params.__engine.provider || 'injected')
+    : resolveProvider({ provider, apiKey, geminiKey })
+  const modelOverrides = normalizeModelOverrides(models, resolvedProvider === 'injected' ? null : resolvedProvider)
   const stageModels = { ...DEFAULT_STAGE_MODELS, ...modelOverrides }
-  const effectiveModels = resolveDeepSeekRouting(stageModels)
+  const effectiveModels = resolvedProvider === 'gemini'
+    ? resolveGeminiRouting(stageModels, geminiProfile)
+    : resolveDeepSeekRouting(stageModels)
   if (!files.length) throw new JobConfigError('未提供任何文件')
   const outDir = path.resolve(outputDir && String(outputDir).trim() ? outputDir : `${process.env.HOME}/Downloads/${topic}`)
   const trace = makeRunTrace(outDir)
@@ -522,11 +608,62 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     notice(`警告：${resolvedSkillDir}/references/deliverables.md 不存在——总结/时间线/逻辑稿的结构模板将读不到。用 --skill-dir 指向含 references/ 的目录。`)
   }
 
+  // Lazy engine initializer so multimodal PDF/audio inputs can reuse the real selected engine (and bill its usage),
+  // while plain text/md/docx runs still reject declared AI summaries BEFORE touching API keys or initializing an engine.
+  const repairToolEvents = []
+  let sel = null
+  const ensureEngine = (initialFilePolicy) => {
+    if (sel) {
+      if (initialFilePolicy && typeof sel.engine.setFilePolicy === 'function') sel.engine.setFilePolicy(initialFilePolicy)
+      return sel
+    }
+    if (params.__engine) {
+      if (initialFilePolicy && typeof params.__engine.setFilePolicy === 'function') params.__engine.setFilePolicy(initialFilePolicy)
+      sel = { provider: params.__engine.provider || 'injected', engine: params.__engine, info: { label: params.__engine.provider || 'injected' } }
+      return sel
+    }
+    try {
+      sel = selectEngine({
+        provider, geminiProfile, useNativeSearch,
+        concurrency, apiKey, geminiKey, tavilyKey, serperKey, jinaKey,
+        filePolicy: initialFilePolicy,
+        onPhase: (title) => { trace.stage(title); if (onPhase) onPhase(title) },
+        onLog,
+        onToolEvent: (event) => {
+          trace.tool(event)
+          if (event && typeof event.label === 'string' && event.label.startsWith('repair:')) {
+            repairToolEvents.push({
+              label: event.label,
+              tool: typeof event.tool === 'string' ? event.tool : null,
+              ok: !!event.ok,
+              code: typeof event.code === 'string' ? event.code : null,
+            })
+          }
+        },
+        onAgentEvent: (event) => trace.agent(event),
+        searchFn: params.searchFn, fetchImpl: params.fetchImpl, localFetchFn: params.localFetchFn, dnsLookup: params.dnsLookup,
+      })
+      return sel
+    } catch (e) {
+      throw new JobConfigError(e.message)
+    }
+  }
+  const lazyMediaTranscriber = (resolvedProvider === 'gemini' || (params.__engine && typeof params.__engine.transcribeMedia === 'function'))
+    ? async (filePath, opts) => {
+        const s = ensureEngine()
+        if (typeof s.engine.transcribeMedia !== 'function') throw new Error('当前引擎不支持多模态媒体直转')
+        return await s.engine.transcribeMedia(filePath, opts)
+      }
+    : null
+
   // 1. materialize uploads to disk, then prepare each
   const fileEntries = []
   const warnings = []
   for (const f of files) {
-    const prepared = await prepareInputFile(f, { topic, date, headingPolicy, outputDir: outDir, uploadDir, convertedDir })
+    const prepared = await prepareInputFile(f, {
+      topic, date, headingPolicy, outputDir: outDir, uploadDir, convertedDir,
+      background, mediaTranscriber: lazyMediaTranscriber, onNotice: notice,
+    })
     if (!prepared) continue
     const { entry, headingWarning, speakerShape } = prepared
     speakerTrace.parse(entry.label, speakerShape)
@@ -553,42 +690,18 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     notice(`沿用既有校对表：${priorSource}`)
   }
 
-  // 3. engine: an injected engine (tests) or DeepSeek + a job-scoped Tavily-first/Serper/Jina runtime. Keys are passed
-  //    explicitly; never mutate process.env, so concurrent jobs cannot leak credentials into one another.
+  // 3. engine: injected (tests), Gemini (@google/genai + native Google Search Grounding), or DeepSeek (Tavily/Serper/Jina).
   const filePolicy = buildFilePolicy({ outputDir: outDir, skillDir: resolvedSkillDir, files: fileEntries, topic, scope })
-  const repairToolEvents = []
-  let sel
-  if (params.__engine) sel = { provider: 'injected', engine: params.__engine, info: { label: 'injected' } }
-  else {
-    try {
-      sel = selectEngine({
-        concurrency, apiKey, tavilyKey, serperKey, jinaKey, filePolicy,
-        onPhase: (title) => { trace.stage(title); if (onPhase) onPhase(title) },
-        onLog,
-        onToolEvent: (event) => {
-          trace.tool(event)
-          if (event && typeof event.label === 'string' && event.label.startsWith('repair:')) {
-            repairToolEvents.push({
-              label: event.label,
-              tool: typeof event.tool === 'string' ? event.tool : null,
-              ok: !!event.ok,
-              code: typeof event.code === 'string' ? event.code : null,
-            })
-          }
-        },
-        onAgentEvent: (event) => trace.agent(event),
-        searchFn: params.searchFn, fetchImpl: params.fetchImpl, localFetchFn: params.localFetchFn, dnsLookup: params.dnsLookup,
-      })
-    } catch (e) {
-      throw new JobConfigError(e.message)
-    }
-  }
+  sel = ensureEngine(filePolicy)
   if (sel.provider === 'deepseek') {
     notice(`provider=${sel.provider}（${sel.info.label}）· baseURL=${sel.info.baseURL} · key=${sel.info.keyVar}`)
     notice(`⚠ ${SOURCE_PROTECTION_NOTE}`)
     if (!(tavilyKey || process.env.TAVILY_API_KEY || serperKey || process.env.SERPER_API_KEY) && (scope.includes('timeline') || verifyDepth !== 'none')) {
       notice('提示：未设 TAVILY_API_KEY 或 SERPER_API_KEY——联网核实/时间线将降级为不联网（refine 不受影响）。')
     }
+  } else if (sel.provider === 'gemini') {
+    notice(`provider=${sel.provider}（${sel.info.label}）· search=${sel.info.nativeSearch ? 'Google Search Grounding（内置，免 Tavily）' : '外部搜索'} · key=${sel.info.keyVar}`)
+    notice(`⚠ ${GEMINI_SOURCE_PROTECTION_NOTE}`)
   }
   notice(`
 开始：${fileEntries.length} 份文件 · scope=${scope.join(',')} · verify=${verifyDepth} · 输出 ${outDir}
@@ -667,8 +780,14 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     speakerTrace.enforce(f.label, phase, enforced)
     return enforced
   }
+  const checkpoint = createCheckpointCapabilities(outDir, { enabled: Boolean(resume && !fresh), headingPolicy })
   const capabilities = {
     requireTurnContract: true,
+    getScoutCheckpoint: checkpoint.getScoutCheckpoint,
+    saveScoutCheckpoint: checkpoint.saveScoutCheckpoint,
+    getRefinedCheckpoint: checkpoint.getRefinedCheckpoint,
+    saveRefinedCheckpoint: checkpoint.saveRefinedCheckpoint,
+    loadAuditedRefinedSet: checkpoint.loadAuditedRefinedSet,
     readFile: (p) => fs.readFileSync(p, 'utf8'),
     // M11a single-shot refine writes the model's response text straight to the 成稿 (no Write-tool agent). Only
     // the single-shot path uses this; the agentic path still writes via the model's Write tool. mkdir -p first
@@ -783,6 +902,8 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
         catalog: params.metadataCatalog,
         model: stageModels.scout,
         refinedFile,
+        sourceText: fs.readFileSync(f.path, 'utf8'),
+        refinedText: before,
         speakerResolution: f.speakerResolution || null,
         speakerRegistry: f.refineContract.speakerTracks || [],
       })
@@ -1039,10 +1160,17 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     stitch: stitchRefineParts,
   }
 
+  const searchProvider = (sel.provider === 'gemini' && sel.engine.nativeSearch)
+    ? 'google-grounding'
+    : ((tavilyKey || process.env.TAVILY_API_KEY) ? 'tavily' : ((serperKey || process.env.SERPER_API_KEY) ? 'serper' : null))
+  const fetchProvider = (sel.provider === 'gemini' && sel.engine.nativeSearch)
+    ? 'google-url-context'
+    : 'jina-reader+local-fallback'
   const A = {
     topic, date, background, outputDir: outDir,
     skillDir: resolvedSkillDir,
     scope, verifyDepth, headingPolicy, chunkMode: params.chunkMode, chunkSize: params.chunkSize,
+    directMode: directMode === false ? false : true,
     refineMode: refineMode === 'single-shot' ? 'single-shot' : undefined,   // M11a: default agentic (byte-equivalent)
     effort,   // M12: { refine?, logic?, summary?, timeline? } reasoning-effort per smart-tier category
     priorGlossaryText, priorGlossaryPath: (!fresh && fs.existsSync(glossaryPath)) ? glossaryPath : undefined,
@@ -1053,9 +1181,9 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     modelOverrides,
     effectiveModels,
     capabilities,
-    searchProvider: (tavilyKey || process.env.TAVILY_API_KEY) ? 'tavily' : ((serperKey || process.env.SERPER_API_KEY) ? 'serper' : null),
-    fetchProvider: 'jina-reader+local-fallback',
-    fresh, annotate: params.annotate, files: fileEntries,
+    searchProvider,
+    fetchProvider,
+    fresh, resume: Boolean(resume), annotate: params.annotate, files: fileEntries,
     plannedChunks: [],
     onChunkPlan: (plan) => trace.plan(plan),
     // 开发模式的说话人事件出口（关闭时下面这一行是空操作）。目前只有 Scout 会发。
@@ -1115,6 +1243,8 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     const contractFailures = Array.isArray(r.turnContractFailures) ? r.turnContractFailures : []
     const executionFailures = [...engineFailures, ...contractFailures]
     const webTelemetry = typeof sel.engine.webTelemetry === 'function' ? sel.engine.webTelemetry() : null
+    const groundingTelemetry = typeof sel.engine.groundingTelemetry === 'function' ? sel.engine.groundingTelemetry() : null
+    const resumed = checkpoint.resumed()
     const executionFailed = !!r.error || (r.failed || []).length > 0
     const primaryFailure = executionFailed
       ? (contractFailures.at(-1) || engineFailures.at(-1) || {
@@ -1140,7 +1270,7 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
       // 只有开了 --dev-trace 才有这一项；默认运行的 run.json 与之前逐字节一致。
       ...(speakerTrace.enabled ? { devTrace: { eventsPath: speakerTrace.eventsPath, summaryPath: speakerTrace.summaryPath } } : {}),
     }
-    const result = { ...r, speakerOutputNormalizations: speakerOutputEnforcements, transcriptMetadata, audit, logicAudit, logicFailed, derivativeAudit, qualityRepair: qualityRepairResult(r), execution, escalation: null, glossaryLint, crossFileConflicts, annotations, anchors, outputDir: outDir, glossaryPath: wroteGlossary ? glossaryPath : null, priorGlossaryPath: priorGlossaryText ? glossaryPath : null, provider: sel.provider, providerInfo: sel.info, modelRouting: effectiveModels, webTelemetry, warnings, usage, startedAt, finishedAt, durationMs }
+    const result = { ...r, speakerOutputNormalizations: speakerOutputEnforcements, transcriptMetadata, audit, logicAudit, logicFailed, derivativeAudit, qualityRepair: qualityRepairResult(r), execution, escalation: null, glossaryLint, crossFileConflicts, annotations, anchors, outputDir: outDir, glossaryPath: wroteGlossary ? glossaryPath : null, priorGlossaryPath: priorGlossaryText ? glossaryPath : null, provider: sel.provider, providerInfo: sel.info, modelRouting: effectiveModels, webTelemetry, groundingTelemetry, resumed, warnings, usage, startedAt, finishedAt, durationMs }
     const artifacts = writeRunArtifacts(result, {
       A,
       outputDir: outDir,
@@ -1159,12 +1289,11 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
     clearInterval(heartbeat)
 
     // Per-run log (time/tokens/estimated cost) — additive, never fatal, opt-out via params.runLog===false
-    // (CLI: --no-run-log). `models` is DeepSeek's tier→model-id map (needed for the flash/pro cost split);
-    // an injected test engine prices as "unknown" (estimateCost → null for any provider it doesn't recognise).
+    // (CLI: --no-run-log). Supports both DeepSeek and Gemini pricing; injected engines price as null.
     let runLog = null
     if (params.runLog !== false) {
-      const runLogModels = sel.provider === 'deepseek' ? effectiveModels : null
-      const entry = buildRunLogEntry({ params, result, provider: sel.provider, models: runLogModels, webTelemetry, searchProvider: A.searchProvider })
+      const runLogModels = (sel.provider === 'deepseek' || sel.provider === 'gemini') ? effectiveModels : null
+      const entry = buildRunLogEntry({ params, result, provider: sel.provider, models: runLogModels, webTelemetry, groundingTelemetry, searchProvider: A.searchProvider })
       const logRes = appendRunLog(entry, { logPath: params.runLogPath })
       if (logRes.ok) runLog = { path: logRes.path, lineCount: logRes.lineCount }
       else notice(`警告：运行日志写入失败：${logRes.error}`)

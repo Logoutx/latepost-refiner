@@ -13,18 +13,22 @@ function safeToken(value, maxLength = 200) {
   return text && text.length <= maxLength && /^[A-Za-z0-9._:-]+$/.test(text) ? text : null
 }
 
+const SUPPORTED_SIGNAL_PROVIDERS = new Set(['deepseek', 'gemini'])
+
 function normalizeProviderSignal(signal) {
-  if (!signal || signal.provider !== 'deepseek') return null
+  if (!signal || !SUPPORTED_SIGNAL_PROVIDERS.has(signal.provider)) return null
   const status = signal.httpStatus == null ? null : Number(signal.httpStatus)
   const choices = signal.choiceCount == null ? null : Number(signal.choiceCount)
-  return {
-    provider: 'deepseek',
+  const base = {
+    provider: signal.provider,
     finishReason: safeToken(signal.finishReason, 80),
     refusalPresent: typeof signal.refusalPresent === 'boolean' ? signal.refusalPresent : null,
     choiceCount: Number.isInteger(choices) && choices >= 0 ? choices : null,
     httpStatus: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
     requestId: safeToken(signal.requestId),
   }
+  if (signal.blockReason != null) base.blockReason = safeToken(signal.blockReason, 80)
+  return base
 }
 
 function normalizeFailure(failure) {

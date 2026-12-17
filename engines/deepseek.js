@@ -16,14 +16,29 @@
 //
 // Client tools Read/Write/Edit share fileops.js. Offline stages never receive web tools.
 
-import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createHash } from 'node:crypto'
 import OpenAI from 'openai'
 import pLimit from 'p-limit'
 import { TOOL_SPECS, runFileTool, makeFilePolicy } from './fileops.js'
 import { makeWebRuntime } from './web.js'
+import {
+  MAX_TURNS,
+  FILE_TOOL_NAMES,
+  WRITE_TOOL_NAMES,
+  ONLINE_LABEL,
+  maxTokensFor,
+  safeProviderToken,
+  agentError,
+  outputSnapshot,
+  parseJSON,
+  stripOuterCodeFence,
+  normalizePromptParts,
+  runOutputValidation,
+  makeValidationGuard,
+  makeParallel,
+  makePipeline,
+} from './shared.js'
 export { formatSearchResults } from './web.js'
 
 // DeepSeek's OpenAI-compatible endpoint. Fixed — there is no --base-url anymore.
@@ -56,32 +71,15 @@ export const REFINE_CHAR_BUDGET = { 'deepseek-v4-pro': 10000, 'deepseek-v4-flash
 // (incompleteable, and itself a liability) — the honest statement is that the whole transcript is processed.
 export const SOURCE_PROTECTION_NOTE = '信源保护提示：DeepSeek 由中国境内公司运营，转录全文将传输至其服务器处理并受当地法规约束（含内容审查——审查即意味着内容被服务端读取）。涉敏感话题或需保护信源的访谈请慎用。'
 
-const MAX_TURNS = 100
-const MAX_OUTPUT_POSTCONDITION_NUDGES = 2
-const MAX_OUTPUT_VALIDATION_STATES = 8
 const toFn = (s) => ({ type: 'function', function: { name: s.name, description: s.description, parameters: s.parameters } })
 const FILE_TOOLS = TOOL_SPECS.map(toFn)
 const WEB_SEARCH_TOOL = toFn({ name: 'web_search', description: '联网搜索，返回若干结果（标题 / 网址 / 摘要）。', parameters: { type: 'object', properties: { query: { type: 'string', description: '搜索词' } }, required: ['query'] } })
 const WEB_FETCH_TOOL = toFn({ name: 'web_fetch', description: '抓取一个网页 URL，返回正文文本（截断）。', parameters: { type: 'object', properties: { url: { type: 'string', description: '网页 URL' } }, required: ['url'] } })
 const WEB_TOOLS = [WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
-const FILE_TOOL_NAMES = new Set(['Read', 'Write', 'Edit', 'Concat'])
-const WRITE_TOOL_NAMES = new Set(['Write', 'Edit', 'Concat'])
-// Online stages (verify/timeline) are the only ones that should search.
-const ONLINE_LABEL = /^(verify|timeline)/
 const structuredTool = (schema) => ({
   type: 'function',
   function: { name: 'structured_output', description: '提交最终结构化结果（符合所需 schema）。完成全部工作后调用一次；不要用普通文字给出最终结果。', parameters: schema },
 })
-
-// big outputs (refine/logic/summary/timeline write whole docs via tool args / content)
-const BIG_LABEL = /^(refine|logic|summary|timeline)/i
-const maxTokensFor = (label = '') => (BIG_LABEL.test(label) ? 64000 : 16000)
-
-function safeProviderToken(value, maxLength = 200) {
-  if (value == null) return null
-  const text = String(value).trim()
-  return text && text.length <= maxLength && /^[A-Za-z0-9._:-]+$/.test(text) ? text : null
-}
 
 function providerSignalFromResponse(comp, choice) {
   const choices = Array.isArray(comp?.choices) ? comp.choices : []
@@ -105,55 +103,6 @@ function providerSignalFromError(error) {
     httpStatus: Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : null,
     requestId: safeProviderToken(error?.requestID || error?.request_id),
   }
-}
-
-function agentError(code, message, retryable = false, providerSignal = null) {
-  const err = new Error(message)
-  err.code = code
-  err.retryable = retryable
-  if (providerSignal) err.providerSignal = providerSignal
-  return err
-}
-
-function outputSnapshot(filePath) {
-  if (!filePath) return null
-  const resolved = path.resolve(String(filePath))
-  try {
-    const stat = fs.statSync(resolved)
-    const exists = stat.isFile()
-    return {
-      path: resolved,
-      exists,
-      bytes: exists ? stat.size : 0,
-      mtimeMs: stat.mtimeMs,
-      ctimeMs: stat.ctimeMs,
-      sha256: exists ? createHash('sha256').update(fs.readFileSync(resolved)).digest('hex') : null,
-    }
-  } catch {
-    return { path: resolved, exists: false, bytes: 0, mtimeMs: null, ctimeMs: null, sha256: null }
-  }
-}
-
-function checkOutputPostcondition(filePath, before) {
-  if (!filePath) return { ok: true }
-  const after = outputSnapshot(filePath)
-  if (!after.exists) return { ok: false, code: 'OUTPUT_MISSING', message: `声明产物未生成：${after.path}` }
-  if (after.bytes <= 0) return { ok: false, code: 'OUTPUT_EMPTY', message: `声明产物为空：${after.path}` }
-  if (before && before.exists && before.sha256 === after.sha256) {
-    return { ok: false, code: 'OUTPUT_NOT_UPDATED', message: `声明产物未在本代理调用中更新：${after.path}` }
-  }
-  return { ok: true, path: after.path, bytes: after.bytes, artifactHash: after.sha256 }
-}
-
-function validationFingerprint(failure = {}) {
-  const errors = Array.isArray(failure.errors)
-    ? failure.errors.map((error) => ({ code: error && error.code, line: error && error.line }))
-    : []
-  return JSON.stringify({ code: failure.code || null, errors, message: failure.message || null })
-}
-
-function validationStateKey(failure = {}) {
-  return `${failure.artifactHash || 'no-artifact-hash'}\n${validationFingerprint(failure)}`
 }
 
 function classifyAgentError(error) {
@@ -189,18 +138,6 @@ export function parseCachedTokens(usage) {
   return (openaiStyle ?? deepseekStyle ?? 0) || 0
 }
 
-function parseJSON(s) {
-  if (s == null) return null
-  if (typeof s === 'object') return s
-  let t = String(s).trim()
-  const fence = t.match(/```(?:json)?\s*([\s\S]*?)```/i)
-  if (fence) t = fence[1].trim()
-  try { return JSON.parse(t) } catch { /* try to extract */ }
-  const m = t.match(/[{[][\s\S]*[}\]]/)
-  if (m) { try { return JSON.parse(m[0]) } catch { /* give up */ } }
-  return null
-}
-
 // Tier word / raw id → DeepSeek model id. Unknown tier → v4-pro (the safe, faithful writing model).
 export const resolveDeepSeekModel = (m) => DEEPSEEK_MODELS[m] || m || DEEPSEEK_MODELS.opus
 export const resolveDeepSeekRouting = (stageModels = {}) => Object.fromEntries(
@@ -224,7 +161,8 @@ export function makeDeepSeekEngine(opts = {}) {
   const log = (msg) => (onLog ? onLog(msg) : process.stderr.write(`  ${msg}\n`))
   const client = opts.client || new OpenAI({ apiKey, baseURL: DEEPSEEK_BASE_URL, timeout: 600000, maxRetries: 4 })
   const limit = pLimit(concurrency)
-  const safeFilePolicy = makeFilePolicy(filePolicy)
+  let safeFilePolicy = makeFilePolicy(filePolicy)
+  const setFilePolicy = (nextPolicy) => { safeFilePolicy = makeFilePolicy(nextPolicy) }
   const web = webRuntime || makeWebRuntime({ tavilyApiKey, searchApiKey, readerApiKey, searchFn, fetchImpl, localFetchFn, dnsLookup, searchK, maxSearchRequestsPerJob, onLog: log })
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, agents: 0, failed: 0, byModel: {} }
   const failures = []
@@ -295,6 +233,93 @@ export function makeDeepSeekEngine(opts = {}) {
     }
   }
 
+  // ---- Direct Fast-Path 1: Single-turn Structured JSON Completion (no Read/Write file tools) ----
+  async function runStructured(promptOrParts, { model, schema, label, maxTokens } = {}) {
+    const modelId = resolveDeepSeekModel(model)
+    const { system, user } = normalizePromptParts(promptOrParts)
+    const messages = []
+    if (system) messages.push({ role: 'system', content: system })
+    messages.push({
+      role: 'user',
+      content: `${user}\n\n【提交方式】请调用 structured_output 工具提交结构化结果（或直接输出符合 schema 的纯 JSON 对象）。`,
+    })
+    let lastSignal = null
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const comp = await create({
+        model: modelId,
+        messages,
+        tools: [structuredTool(schema)],
+        max_tokens: maxTokens || maxTokensFor(label),
+      })
+      const choice = comp.choices?.[0]
+      lastSignal = providerSignalFromResponse(comp, choice)
+      if (!choice) throw agentError('MODEL_EMPTY_RESPONSE', `${label || 'agent'} 未返回 choice`, true, lastSignal)
+      if (choice.message?.refusal) throw agentError('MODEL_REFUSAL', `${label || 'agent'} 被模型明确拒绝`, false, lastSignal)
+      if (choice.finish_reason === 'content_filter') throw agentError('CONTENT_FILTER', `${label || 'agent'} 被内容过滤`, false, lastSignal)
+      const so = (choice.message?.tool_calls || []).find((c) => c.function?.name === 'structured_output')
+      const parsed = (so && parseJSON(so.function.arguments)) || parseJSON(choice.message?.content)
+      if (parsed && typeof parsed === 'object') return parsed
+      if (attempt === 0) {
+        const asst = { role: 'assistant', content: choice.message?.content ?? '' }
+        if (choice.message?.reasoning_content != null) asst.reasoning_content = choice.message.reasoning_content
+        messages.push(asst, { role: 'user', content: '请调用 structured_output 工具提交合法 JSON 结构化结果。' })
+      }
+    }
+    throw agentError('STRUCTURED_OUTPUT_MISSING', `${label || 'agent'} 未返回结构化结果`, true, lastSignal)
+  }
+
+  // ---- Direct Fast-Path 2: Direct Text Completion (with optional Turn-IR validation self-correction) ----
+  async function runComplete(promptOrParts, { model, label, maxTokens, validateText } = {}) {
+    const modelId = resolveDeepSeekModel(model)
+    const { system, user } = normalizePromptParts(promptOrParts)
+    const messages = []
+    if (system) messages.push({ role: 'system', content: system })
+    messages.push({ role: 'user', content: user })
+    let lastSignal = null
+    const recordValidationFailure = makeValidationGuard({ getSignal: () => lastSignal })
+
+    for (let turn = 0; turn < MAX_TURNS; turn += 1) {
+      const comp = await create({ model: modelId, messages, max_tokens: maxTokens || maxTokensFor(label) })
+      const choice = comp.choices?.[0]
+      lastSignal = providerSignalFromResponse(comp, choice)
+      if (!choice) throw agentError('MODEL_EMPTY_RESPONSE', `${label || 'agent'} 未返回 choice`, true, lastSignal)
+      if (choice.message?.refusal) throw agentError('MODEL_REFUSAL', `${label || 'agent'} 被模型明确拒绝`, false, lastSignal)
+      if (choice.finish_reason === 'content_filter') throw agentError('CONTENT_FILTER', `${label || 'agent'} 被内容过滤`, false, lastSignal)
+      const text = stripOuterCodeFence(choice.message?.content || '')
+      if (!text) throw agentError('MODEL_EMPTY_CONTENT', `${label || 'agent'} 返回空内容`, true, lastSignal)
+      if (typeof validateText !== 'function') return text
+
+      let validation
+      try {
+        validation = await validateText(text)
+      } catch (error) {
+        validation = {
+          ok: false,
+          code: (error && error.code) || 'OUTPUT_VALIDATION_FAILED',
+          message: (error && error.message) || '输出结构校验异常',
+          kind: 'validation',
+        }
+      }
+      if (validation === true || (validation && validation.ok === true)) return text
+      const failure = {
+        ...(validation && typeof validation === 'object' ? validation : {}),
+        ok: false,
+        code: (validation && validation.code) || 'OUTPUT_VALIDATION_FAILED',
+        message: (validation && validation.message) || '输出未通过结构校验',
+        kind: 'validation',
+      }
+      log(`⚠ ${label || 'agent'} 直通输出校验未过：${failure.code} ${failure.message}`)
+      recordValidationFailure(failure)
+      const asst = { role: 'assistant', content: choice.message?.content ?? '' }
+      if (choice.message?.reasoning_content != null) asst.reasoning_content = choice.message.reasoning_content
+      messages.push(asst, {
+        role: 'user',
+        content: `${failure.code}: ${failure.message}。请修复以上全部结构问题，并直接重新输出完整的修正文本（不要加前言或代码围栏）。`,
+      })
+    }
+    throw agentError('AGENT_TURN_LIMIT', `${label || 'agent'} 达到纠错轮次上限（${MAX_TURNS}）`, false, lastSignal)
+  }
+
   async function runAgent(prompt, {
     model,
     schema,
@@ -311,42 +336,18 @@ export function makeDeepSeekEngine(opts = {}) {
     const tools = [...FILE_TOOLS]
     if (ONLINE_LABEL.test(label || '')) tools.push(...WEB_TOOLS)
     if (schema) tools.push(structuredTool(schema))
+    const { system, user } = normalizePromptParts(prompt)
     const content = schema
-      ? `${prompt}\n\n【提交方式】完成全部工作后，必须调用 structured_output 工具提交结构化结果；不要用普通文字给出最终结果。`
-      : prompt
-    const messages = [{ role: 'user', content }]
+      ? `${user}\n\n【提交方式】完成全部工作后，必须调用 structured_output 工具提交结构化结果；不要用普通文字给出最终结果。`
+      : user
+    const messages = system ? [{ role: 'system', content: system }, { role: 'user', content }] : [{ role: 'user', content }]
     let nudges = 0
-    let outputPostconditionNudges = 0
-    const outputValidationStates = []
     let unrecoveredWriteFailure = null
     let lastProviderSignal = null
     const beforeOutput = outputSnapshot(outputPath)
+    const recordValidationFailure = makeValidationGuard({ getSignal: () => lastProviderSignal })
 
-    const checkDeclaredOutput = async () => {
-      const post = checkOutputPostcondition(outputPath, beforeOutput)
-      if (!post.ok) return { ...post, kind: 'postcondition' }
-      if (typeof validateOutput !== 'function') return post
-      try {
-        const validation = await validateOutput(post)
-        if (validation === true || (validation && validation.ok === true)) return post
-        return {
-          ...(validation && typeof validation === 'object' ? validation : {}),
-          ok: false,
-          code: (validation && validation.code) || 'OUTPUT_VALIDATION_FAILED',
-          message: (validation && validation.message) || '声明产物未通过结构校验',
-          kind: 'validation',
-          artifactHash: post.artifactHash,
-        }
-      } catch (error) {
-        return {
-          ok: false,
-          code: (error && error.code) || 'OUTPUT_VALIDATION_FAILED',
-          message: (error && error.message) || '声明产物结构校验异常',
-          kind: 'validation',
-          artifactHash: post.artifactHash,
-        }
-      }
-    }
+    const checkDeclaredOutput = () => runOutputValidation(outputPath, beforeOutput, validateOutput)
 
     const rejectStructuredOutput = (failure, toolCallId) => {
       log(`⚠ ${label || 'agent'} 拒绝 structured_output：${failure.code} ${failure.message}`)
@@ -354,43 +355,7 @@ export function makeDeepSeekEngine(opts = {}) {
         ? '请按以上全部结构诊断修改同一产物，再重新提交 structured_output。'
         : '请先成功写入声明产物，再重新提交 structured_output。'
       messages.push({ role: 'tool', tool_call_id: toolCallId, content: `${failure.code}: ${failure.message}。${instruction}` })
-
-      if (failure.kind !== 'validation') {
-        outputPostconditionNudges += 1
-        if (outputPostconditionNudges >= MAX_OUTPUT_POSTCONDITION_NUDGES) {
-          throw agentError(failure.code, failure.message, false, lastProviderSignal)
-        }
-        return
-      }
-
-      const stateKey = validationStateKey(failure)
-      const previousIndex = outputValidationStates.lastIndexOf(stateKey)
-      const immediatelyPrevious = previousIndex >= 0 && previousIndex === outputValidationStates.length - 1
-      outputValidationStates.push(stateKey)
-      if (immediatelyPrevious) {
-        throw agentError(
-          'OUTPUT_VALIDATION_NO_PROGRESS',
-          `声明产物结构修正没有推进；最后诊断为 ${failure.code}: ${failure.message}`,
-          false,
-          lastProviderSignal,
-        )
-      }
-      if (previousIndex >= 0) {
-        throw agentError(
-          'OUTPUT_VALIDATION_OSCILLATION',
-          `声明产物结构修正在已见状态之间振荡；最后诊断为 ${failure.code}: ${failure.message}`,
-          false,
-          lastProviderSignal,
-        )
-      }
-      if (outputValidationStates.length >= MAX_OUTPUT_VALIDATION_STATES) {
-        throw agentError(
-          'OUTPUT_VALIDATION_LIMIT',
-          `声明产物结构修正达到安全上限（${MAX_OUTPUT_VALIDATION_STATES} 个不同状态）；最后诊断为 ${failure.code}: ${failure.message}`,
-          false,
-          lastProviderSignal,
-        )
-      }
+      recordValidationFailure(failure)
     }
 
     for (let turn = 0; turn < MAX_TURNS; turn++) {
@@ -462,8 +427,7 @@ export function makeDeepSeekEngine(opts = {}) {
     throw agentError('AGENT_TURN_LIMIT', `${label || 'agent'} 达到工具循环上限（${MAX_TURNS}）`, false, lastProviderSignal)
   }
 
-  // Limiter wraps each agent (leaf unit); nested parallel shares one global cap, no deadlock.
-  function agent(prompt, agentOpts = {}) {
+  function wrapUnit(fn, prompt, agentOpts = {}) {
     return limit(async () => {
       usage.agents++
       const baseEvent = {
@@ -472,7 +436,7 @@ export function makeDeepSeekEngine(opts = {}) {
       }
       emitAgentEvent({ ...baseEvent, status: 'started' })
       try {
-        const value = await runAgent(prompt, agentOpts)
+        const value = await fn(prompt, agentOpts)
         emitAgentEvent({ ...baseEvent, status: 'completed' })
         return value
       } catch (e) {
@@ -486,22 +450,21 @@ export function makeDeepSeekEngine(opts = {}) {
     })
   }
 
-  function parallel(thunks) {
-    return Promise.all((thunks || []).map((t) => Promise.resolve().then(t).catch(() => null)))
+  // Limiter wraps each agent (leaf unit); nested parallel shares one global cap, no deadlock.
+  function agent(prompt, agentOpts = {}) {
+    return wrapUnit(runAgent, prompt, agentOpts)
   }
 
-  function pipeline(items, ...stages) {
-    return Promise.all(
-      (items || []).map(async (item, i) => {
-        let v = item
-        for (const stage of stages) {
-          try { v = await stage(v, item, i) } catch { return null }
-          if (!v) return null
-        }
-        return v
-      })
-    )
+  function structured(prompt, structuredOpts = {}) {
+    return wrapUnit(runStructured, prompt, structuredOpts)
   }
+
+  function complete(prompt, completeOpts = {}) {
+    return wrapUnit(runComplete, prompt, completeOpts)
+  }
+
+  const parallel = makeParallel()
+  const pipeline = makePipeline()
 
   // Faithful-refine budget for the model a refine tier resolves to. Returns { model, budget } when the model
   // declares a budget, else undefined — the pipeline reads it to decide auto-chunking, and undefined means
@@ -513,9 +476,11 @@ export function makeDeepSeekEngine(opts = {}) {
   }
 
   return {
-    agent, parallel, pipeline, phase, log,
+    provider: 'deepseek',
+    agent, structured, complete, parallel, pipeline, phase, log,
     usage: () => ({ ...usage, byModel: Object.fromEntries(Object.entries(usage.byModel).map(([k, v]) => [k, { ...v }])) }),
     failures: () => failures.map((f) => ({ ...f })),
+    setFilePolicy,
     refineBudget,
     webTelemetry: web.telemetry,
   }

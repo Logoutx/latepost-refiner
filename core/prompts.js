@@ -104,16 +104,20 @@ ${readPlan(f)}`
         ? `- ending_anchor：本段含全文结尾——line=文件总行数（约 ${f.lines}）；text=全文最后一句话**原样照抄**。`
         : `- ending_anchor：本段不是全文结尾——line=本段最后一行行号（约 ${chunk.endLine}）、text 留空或填该行原文即可（合并时以含结尾的那段为准）。`)
     : `- ending_anchor：line=文件总行数；text=原文最后一句话**原样照抄**。`
-  return `你是访谈转录「侦察」子代理。
-
-采访背景：${a.background}
+  return `${scoutSystemRules(a)}
 
 ${where}
 ${f.speakerHints ? `已知发言人线索：${f.speakerHints}` : ''}
 ${f.notes ? `额外提醒：${f.notes}` : ''}
-${knownNote(a)}
 
 ${readBlock}
+${endingBullet}`
+}
+
+// Static + batch-shared prefix for Scout so multi-file and multi-chunk scouts maximize provider prefix cache hits.
+export function scoutSystemRules(a) {
+  return `你是访谈转录「侦察」子代理。
+
 读完后按 schema 返回结构化侦察结果：
 - speakers：为源转录的**每一条发言轨道**填写 label（源标签原样）、role、identity、output_label、output_label_confidence、output_label_evidence 和一处 sample。sample 必须是该轨道一整行**逐字照抄**的原文标签样例，保留行首时间码/括号、标签、冒号及同行正文，不能省略或改写；代码只会用能在原稿逐字回查的 sample 恢复陌生格式。output_label 是精校稿最终可见的纯标签：能从全文判断具体是谁时，**只写真名**（如「刘益枫」，不要带公司/title）；真名不确定时才写可区分角色（如「记者」「受访者」「PR」）；连角色也拿不准则留空，绝不猜人名。相同源标签在全文只能对应同一个 output_label。
   · 具体姓名只有在**本人自我介绍、speakerHints 明示、或另一条清楚分轨的发言直接称呼此人**等直接证据成立时，才可标 output_label_confidence=high，并把依据原句写进 output_label_evidence。只是在该轨道正文里提到某个名字、转述某人观点、或混轨段里出现“赵磊，你们组……”一类喊话，不能证明该轨道本人就是赵磊；这种情况 confidence 只能 medium/low，output_label 应退回角色。
@@ -126,8 +130,36 @@ ${readBlock}
 - errors：明显转写错误按类别举例（同音字错/英文听写错/（音）标记/夹行时间戳/乱码/Word 残讯）。
 - themes：这份大致谈了哪些主题。
 - has_existing_headings：源文件是否已带小标题行（#/##/【】式标题）。
+- special_notes：该份特别提醒（拒答/敏感语境要保留、收尾离场后的闲聊、称呼混乱重灾区等）。
+
+采访背景：${a.background}
+${knownNote(a)}`
+}
+
+// Direct single-turn Scout prompt for API engines when host fs already has the source text in memory.
+// Eliminates multi-turn Read() round-trips while keeping the exact same schema and prefix-cacheable system block.
+export function directScoutPrompt(f, a, sourceText, chunk) {
+  const isChunk = !!(chunk && chunk.count > 1)
+  const where = isChunk
+    ? `本份文件：${f.path}——这是它的**第 ${chunk.idx}/${chunk.count} 段**（源文件第 ${chunk.startLine}–${chunk.endLine} 行，全文约 ${f.lines} 行）。只抽取**本段内**出现的实体与发言人。`
+    : `本份文件：${f.path}（共 ${f.lines} 行）`
+  const endingBullet = isChunk
+    ? (chunk.isLast
+        ? `- ending_anchor：本段含全文结尾——line=文件总行数（约 ${f.lines}）；text=全文最后一句话**原样照抄**。`
+        : `- ending_anchor：本段不是全文结尾——line=本段最后一行行号（约 ${chunk.endLine}）、text 留空或填该行原文即可。`)
+    : `- ending_anchor：line=文件总行数（${f.lines}）；text=原文最后一句话**原样照抄**。`
+  return {
+    system: scoutSystemRules(a),
+    user: `${where}
+${f.speakerHints ? `已知发言人线索：${f.speakerHints}` : ''}
+${f.notes ? `额外提醒：${f.notes}` : ''}
+任务：阅读下方 <源转录> 全文，**不精校、不联网、不大段摘录原文**，直接按 schema 返回 JSON 结构化侦察结果。
 ${endingBullet}
-- special_notes：该份特别提醒（拒答/敏感语境要保留、收尾离场后的闲聊、称呼混乱重灾区等）。`
+
+<源转录>
+${sourceText}
+</源转录>`,
+  }
 }
 
 export function verifyPrompt(table, a) {
@@ -172,6 +204,43 @@ ${TURN_IR_V2_RULES}
 - 分段不等于改来源：长 turn 可以用多个 split block；同说话人 ASR 碎轮可以用一个 merge block。来源关系服务于回溯，不要求成稿机械一对一。`
 }
 
+// Static + batch-shared Turn IR v2 Refine prefix (byte-identical across all chunks and files in a batch
+// so provider prefix/implicit caching hits at 75–90% instead of being busted by per-chunk paths/indices).
+export function refineTurnIrSystemRules(glossary, a) {
+  return `你是访谈转录「精校」子代理。宿主程序已经把原稿转换成不可变的 source turn 账本；你把它们映射成可变的 output block，文档结构与说话人标签由宿主程序最终渲染。
+
+${turnIrV2PromptBlock()}
+
+${EDITORIAL_RULES}
+${headingNote(a.headingPolicy) ? `\n${headingNote(a.headingPolicy)}\n` : ''}
+【统一校对表】（「联网核实结论」与「写法统一」优先；标 ⚠ 的条目未采纳、勿套用）：
+${glossary}`
+}
+
+// Direct single-turn Turn IR v2 Refine prompt for API engines with host fs access:
+// the host inlines the pre-built envelope directly and parses the raw returned Turn IR v2 text (no Read/Write JSON-escaping round-trips).
+export function directRefineTurnIrPrompt(f, glossary, finding, a, chunk, envelopeText) {
+  const notes = (finding && finding.special_notes || []).map((s) => '- ' + s).join('\n')
+  const turnCount = (chunk && Array.isArray(chunk.turnIds))
+    ? chunk.turnIds.length
+    : ((f.refineContract && f.refineContract.records || []).length)
+  const chunkNote = chunk && chunk.count > 1
+    ? `这是第 ${chunk.idx}/${chunk.count} 块；输入已只保留本块拥有的 ${turnCount} 个 source turn，不要再按原稿行号自行切边界。`
+    : `这是整份文件，共 ${turnCount} 个 source turn。`
+  return {
+    system: refineTurnIrSystemRules(glossary, a),
+    user: `${chunkNote}
+${notes ? `【该份特别提醒】\n${notes}\n` : ''}【输出方式（务必严格）】直接输出精校完成后的完整 Turn IR v2 文本本身，**不要**加任何前言、解释、总结或 Markdown 代码围栏：
+- 第一条非空行必须逐字为 \`<!-- LRB_TURN_CONTRACT v2 -->\`
+- 紧跟按原顺序完整记账的全部 \`## \` 小标题与成对 \`<!-- LRB_OUTPUT_BLOCK ... -->...<!-- /LRB_OUTPUT_BLOCK -->\` 块
+- 除了这份 Turn IR v2 文档正文外，不要输出任何其它字符。
+
+<结构化输入草稿>
+${envelopeText}
+</结构化输入草稿>`,
+  }
+}
+
 export function refinePrompt(f, glossary, finding, a, chunk) {
   // Scout results may be missing fields (schema is not strict, to avoid validation-retry loops) — if the anchor is absent, let the refine agent Read the source file's tail itself
   const anchor = finding.ending_anchor || {}
@@ -188,27 +257,18 @@ export function refinePrompt(f, glossary, finding, a, chunk) {
     const chunkNote = chunk && chunk.count > 1
       ? `这是第 ${chunk.idx}/${chunk.count} 块；输入文件已经只保留本块拥有的 ${turnCount} 个 source turn，不要再按原稿行号自行切边界。`
       : `这是整份文件，共 ${turnCount} 个 source turn。`
-    return `你是访谈转录「精校」子代理。宿主程序已经把原稿转换成不可变的 source turn 账本；你把它们映射成可变的 output block，文档结构与说话人标签由宿主程序最终渲染。
-
-【统一校对表】（「联网核实结论」与「写法统一」优先；标 ⚠ 的条目未采纳、勿套用）：
-${glossary}
+    return `${refineTurnIrSystemRules(glossary, a)}
 
 【结构化输入】${contractPath}
 【输出】Write 到 ${outPath}
 ${chunkNote}
-先完整 Read 结构化输入；它已经是宿主生成的默认 \`keep\` output-block 草稿。直接在这份 envelope 上精校，只有确实发生合并、拆分或折叠时才修改来源关系。
-
-${turnIrV2PromptBlock()}
-
-${notes ? `【该份特别提醒】\n${notes}\n` : ''}${headingNote(a.headingPolicy)}
-
-${EDITORIAL_RULES}
+${notes ? `【该份特别提醒】\n${notes}\n` : ''}先完整 Read 结构化输入；它已经是宿主生成的默认 \`keep\` output-block 草稿。直接在这份 envelope 上精校，只有确实发生合并、拆分或折叠时才修改来源关系。
 
 完成后按 schema 返回 path（=${outPath}）、headings（你添加的 ## 小标题）、key_fixes、open_questions。`
   }
 
-  // Chunked branch: this agent refines ONLY its line span and writes a part file; a stitch agent merges
-  // the parts afterwards. Ownership rule keeps the K parallel agents from overlapping or leaving a gap.
+  // Chunked branch: static RULES + shared glossary + file-level context come FIRST so K parallel chunks share
+  // an identical cacheable prefix; per-chunk index, line range, read plan, and output path sit at the tail.
   if (chunk && chunk.count > 1) {
     const outPart = partPath(f.outPath, chunk.idx)
     const steps = readPlanRange(f, chunk.startLine, chunk.endLine)
@@ -227,12 +287,17 @@ ${EDITORIAL_RULES}
     const tailNote = chunk.isLast
       ? `【收尾】你这一块覆盖到源文件结尾（约第 ${f.lines} 行${anchor.text ? `，最后一句「${anchor.text}」` : ''}）——必须精校到最后，正文绝不能中途断掉（结尾客套可折成一句说明）。`
       : `【收尾】你不是最后一块，正常精校到你负责的最后一${trackless ? '内容块' : '轮发言'}即可，**不要补任何结束语 / 总结 / 收束注**——后面还有别的块接着写。`
-    return `你是访谈转录「精校」子代理（分块并行：本份共 ${chunk.count} 块，你负责第 ${chunk.idx} 块）。
+    return `你是访谈转录「精校」子代理（分块并行）。
 
+${RULES}
+${headingNote(a.headingPolicy) ? `\n${headingNote(a.headingPolicy)}\n` : ''}
 【写法对照表（精校用）】（表中已是核实后的统一写法，照此统一人名/品牌/术语——**标 ⚠ 的人名条目未采纳、勿套用**；「写法统一」一节的术语/品牌请**初次落笔就写对**，不要先写错再回头逐字改）：
 ${glossary}
 
-【源文件】${sourcePath}（全文约 ${f.lines} 行）。你只负责其中**第 ${chunk.startLine}–${chunk.endLine} 行**这一段。
+${speakers}
+${notes ? `【该份特别提醒】\n${notes}` : ''}
+【源文件】${sourcePath}（全文约 ${f.lines} 行）。
+【本块任务】本份共 ${chunk.count} 块，你负责第 ${chunk.idx} 块（其中**第 ${chunk.startLine}–${chunk.endLine} 行**这一段）。
 读取计划（首尾各多读约 ${CHUNK_MARGIN} 行邻接内容，好看清边界处的整轮发言；只精校属于你的那些发言轮）：
 ${steps.map((s, i) => `${i + 1}. ${s}`).join('\n')}
 
@@ -241,11 +306,6 @@ ${boundaryRules}
 
 【输出】Write 到 ${outPart}
 ${headBlock}
-${speakers}
-${notes ? `【该份特别提醒】\n${notes}` : ''}
-${headingNote(a.headingPolicy)}
-
-${RULES}
 
 ${tailNote}
 
@@ -257,6 +317,8 @@ ${tailNote}
     : `【收尾锚点】源文件共约 ${f.lines} 行——先用 Read 看源文件最后约 30 行确认结尾内容，成稿必须覆盖到源文件结尾（收尾客套可折成一句说明；正文绝不能中途断掉）。`
   return `你是访谈转录「精校」子代理。
 
+${RULES}
+${headingNote(a.headingPolicy) ? `\n${headingNote(a.headingPolicy)}\n` : ''}
 【统一校对表】（「联网核实结论」与「写法统一」两节优先级最高，与前文冲突时以它们为准——但其中**标 ⚠ 的条目未被采纳、勿套用**；「写法统一」里的术语/品牌请**初次落笔就写对**，不要先写错再回头逐字改）：
 ${glossary}
 
@@ -265,9 +327,6 @@ ${glossary}
 【抬头】第一行 \`# ${f.title}\`；第二行 \`${f.subtitle}\`
 ${speakers}
 ${notes ? `【该份特别提醒】\n${notes}` : ''}
-${headingNote(a.headingPolicy)}
-
-${RULES}
 
 ${anchorNote}
 
@@ -297,7 +356,7 @@ ${list}
 }
 
 
-export function dedupPrompt(listText, a) {
+export function dedupSystemRules(a) {
   return `你是「疑似同指」核查子代理。下面是从多份访谈里抽出、已按“共享强名”聚类后的实体清单。聚类是纯字符串匹配，**抓不到写法完全不同、却其实指同一对象**的情况——例如同音异写的人名（王勇 / 汪勇）、口号的不同转写（现场制 / 现厂制）、同一产品的不同叫法。
 
 采访背景（判断时参考）：${a.background}
@@ -310,10 +369,20 @@ export function dedupPrompt(listText, a) {
 - 每组 members 至少 2 个写法；给出 kind（person/brand/term）、why（一句话理由）。没有可疑项就返回空 suspects=[]。
 - **preferred（关键）**：当 kind 是 **term/brand**（术语/口号/品牌/产品名）且你有把握时，给出该组的**正确标准写法**（必须是 members 里的某一个，如「优鲜醇 / 优鲜纯」给 preferred=「优鲜纯」）——这会作为“写法统一”指令直接交给精校套用，省去它来回改字。**人名（person）一律留空 preferred**（合并人名身份须人工确认，绝不自动并）；术语但你拿不准标准写法的也留空。
 
-${(a.doNotMerge && a.doNotMerge.length) ? `已人工确认为**不同对象**、**勿再标记为疑似同指**：${a.doNotMerge.map((p) => (p || []).join('／')).join('；')}\n` : ''}实体清单（canonical ← 变体 ｜ 线索 ｜ 类别/出处）：
-${listText}
-
 按 schema 返回 suspects。注意：why（理由）会原样写进存档校对表——遵守排版规范：阿拉伯数字、中文与英文/数字间加半角空格、引号用全角 “”。members/preferred 是写法本身，不要改动其内部空格。`
+}
+
+export function directDedupPrompt(listText, a) {
+  return {
+    system: dedupSystemRules(a),
+    user: `${(a.doNotMerge && a.doNotMerge.length) ? `已人工确认为**不同对象**、**勿再标记为疑似同指**：${a.doNotMerge.map((p) => (p || []).join('／')).join('；')}\n` : ''}实体清单（canonical ← 变体 ｜ 线索 ｜ 类别/出处）：
+${listText}`,
+  }
+}
+
+export function dedupPrompt(listText, a) {
+  const { system, user } = directDedupPrompt(listText, a)
+  return `${system}\n\n${user}`
 }
 
 export function speakerCandidatePrompt(f, candidates = []) {
