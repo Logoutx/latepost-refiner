@@ -24,11 +24,11 @@ GEMINI_API_KEY=... node universal/cli.js \
   --out "<输出目录>"
 ```
 
-- `--profile balanced`（默认）：`gemini-3.8-flash`（侦察/核实/去重/元数据）+ `gemini-4-hydrogen`（精校/逻辑稿/总结/时间线）。
-- `--profile flagship`：写作档升级为 `gemini-4-neon`。
-- `--profile lite`：`gemini-3.5-flash-lite` + `gemini-3.8-flash`（极速低成本）。
+- `--profile balanced`（默认）：全阶段 `gemini-4-hydrogen`（通过思考深度分层：`low` 侦察、`medium` 核实/去重、`high` 精校/总结/时间线；避开 2027-01-01 后 `gemini-3.8-flash` 涨价倒挂）。
+- `--profile flagship`：`gemini-4-hydrogen`（侦察/核实/去重）+ `gemini-4-neon`（写作/精校/逻辑稿）。
+- `--profile lite`：`gemini-3.5-flash-lite`（仅侦察）+ `gemini-4-hydrogen`（核实/精校，绝不用 Flash-Lite 精校）。
 - `--resume`：基于源文与校对表 SHA-256 哈希跳过已通过审计的阶段；也支持在已有过审精校稿的基础上直接 `--scope summary,timeline --resume` 补跑派生件。
-- **多模态直读**：Gemini 模式原生支持 `.mp3`/`.m4a`/`.wav`/`.ogg`/`.flac`/`.aac`/`.webm` 音频逐字直转（含说话人区分），以及在未装 `markitdown` 时直读 `.pdf`。DeepSeek 模式默认复用 `DEEPSEEK_API_KEY` 调用官方 Search/Fetch API（免 Tavily）、OCR API（`.pdf`/`.doc`/`.ppt`/`.pptx`）与 ASR API（≤8 MiB / ≤120s 16-bit PCM `.wav` 或 Ogg Opus `.ogg`；更长音频或其它格式需装 `ffmpeg` 自动转码分段，不含说话人分离）。
+- **多模态直读**：Gemini 模式音频默认走专用 `gemini-transcribe-1`（Interactions API，最长 8 小时，≤15 分钟支持 8 人说话人分离与词级时间戳，并自动从主题/背景抽取自定义词表，~$0.19/小时；超长音频自动关闭分离续跑）；未装 `markitdown` 时直读 `.pdf/.doc/.ppt/.pptx`。DeepSeek 模式默认复用 `DEEPSEEK_API_KEY` 调用官方 Search/Fetch API（免 Tavily）、OCR API（`.pdf`/`.doc`/`.ppt`/`.pptx`）与 ASR API（≤8 MiB / ≤120s 16-bit PCM `.wav` 或 Ogg Opus `.ogg`；更长音频或其它格式需装 `ffmpeg` 自动转码分段，不含说话人分离）。
 
 ### 本地网页版
 

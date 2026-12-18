@@ -78,13 +78,13 @@ const SCRIPT_DIR = path.dirname(__filename)
 const SKILL_DIR = path.resolve(SCRIPT_DIR, '..')
 
 export const GEMINI_NATIVE_MODEL_PROFILE = {
-  scout: { model: 'gemini-3.8-flash', thinking_level: 'low', antigravity_model: 'flash' },
-  check: { model: 'gemini-3.8-flash', thinking_level: 'low', antigravity_model: 'flash' },
-  stitch: { model: 'gemini-3.8-flash', thinking_level: 'low', antigravity_model: 'flash' },
-  verify: { model: 'gemini-3.8-flash', thinking_level: 'medium', antigravity_model: 'flash' },
-  dedup: { model: 'gemini-3.8-flash', thinking_level: 'medium', antigravity_model: 'flash' },
-  summary: { model: 'gemini-4-hydrogen', thinking_level: 'high', antigravity_model: 'pro' },
-  timeline: { model: 'gemini-4-hydrogen', thinking_level: 'high', antigravity_model: 'pro' },
+  scout: { model: 'gemini-4-hydrogen', thinking_level: 'low', antigravity_model: 'flash' },
+  check: { model: 'gemini-4-hydrogen', thinking_level: 'low', antigravity_model: 'flash' },
+  stitch: { model: 'gemini-4-hydrogen', thinking_level: 'low', antigravity_model: 'flash' },
+  verify: { model: 'gemini-4-hydrogen', thinking_level: 'medium', antigravity_model: 'flash' },
+  dedup: { model: 'gemini-4-hydrogen', thinking_level: 'medium', antigravity_model: 'flash' },
+  summary: { model: 'gemini-4-hydrogen', thinking_level: 'high', antigravity_model: 'flash' },
+  timeline: { model: 'gemini-4-neon', thinking_level: 'high', antigravity_model: 'inherit' },
   refine: { model: 'gemini-4-neon', thinking_level: 'high', antigravity_model: 'inherit' },
   'single-pass': { model: 'gemini-4-neon', thinking_level: 'high', antigravity_model: 'inherit' },
   'logic-plan': { model: 'gemini-4-neon', thinking_level: 'high', antigravity_model: 'inherit' },
@@ -92,7 +92,7 @@ export const GEMINI_NATIVE_MODEL_PROFILE = {
 }
 
 function stageProfile(A, stage) {
-  const base = GEMINI_NATIVE_MODEL_PROFILE[stage] || { model: 'gemini-4-hydrogen', thinking_level: 'medium', antigravity_model: 'pro' }
+  const base = GEMINI_NATIVE_MODEL_PROFILE[stage] || { model: 'gemini-4-hydrogen', thinking_level: 'medium', antigravity_model: 'flash' }
   const override = A && A.geminiModels && A.geminiModels[stage]
   if (typeof override === 'string') return { ...base, model: override }
   if (override && typeof override === 'object') return { ...base, ...override }

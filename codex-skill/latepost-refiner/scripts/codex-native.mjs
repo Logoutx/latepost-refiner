@@ -62,21 +62,21 @@ const SCRIPT_DIR = path.dirname(__filename)
 const SKILL_DIR = path.resolve(SCRIPT_DIR, '..')
 
 export const CODEX_MODEL_PROFILE = {
-  scout: { model: 'gpt-5.4-mini', reasoning_effort: 'low' },
-  check: { model: 'gpt-5.4-mini', reasoning_effort: 'low' },
-  stitch: { model: 'gpt-5.4-mini', reasoning_effort: 'low' },
-  verify: { model: 'gpt-5.4', reasoning_effort: 'medium' },
-  dedup: { model: 'gpt-5.4', reasoning_effort: 'medium' },
-  summary: { model: 'gpt-5.4', reasoning_effort: 'medium' },
-  timeline: { model: 'gpt-5.4', reasoning_effort: 'high' },
-  refine: { model: 'gpt-5.5', reasoning_effort: 'high' },
-  'single-pass': { model: 'gpt-5.5', reasoning_effort: 'high' },
-  'logic-plan': { model: 'gpt-5.5', reasoning_effort: 'high' },
-  logic: { model: 'gpt-5.5', reasoning_effort: 'high' },
+  scout: { model: 'gpt-6-luna', reasoning_effort: 'medium' },
+  check: { model: 'gpt-6-luna', reasoning_effort: 'medium' },
+  stitch: { model: 'gpt-6-luna', reasoning_effort: 'low' },
+  verify: { model: 'gpt-6.1-terra', reasoning_effort: 'medium' },
+  dedup: { model: 'gpt-6.1-terra', reasoning_effort: 'medium' },
+  summary: { model: 'gpt-6.1-terra', reasoning_effort: 'medium' },
+  timeline: { model: 'gpt-6.2-sol', reasoning_effort: 'medium' },
+  refine: { model: 'gpt-6.3-astra', reasoning_effort: 'low' },
+  'single-pass': { model: 'gpt-6.3-astra', reasoning_effort: 'low' },
+  'logic-plan': { model: 'gpt-6.3-astra', reasoning_effort: 'low' },
+  logic: { model: 'gpt-6.3-astra', reasoning_effort: 'low' },
 }
 
 function stageProfile(A, stage) {
-  const base = CODEX_MODEL_PROFILE[stage] || { model: 'gpt-5.4', reasoning_effort: 'medium' }
+  const base = CODEX_MODEL_PROFILE[stage] || { model: 'gpt-6.2-sol', reasoning_effort: 'medium' }
   const override = A && A.codexModels && A.codexModels[stage]
   if (typeof override === 'string') return { ...base, model: override }
   if (override && typeof override === 'object') return { ...base, ...override }

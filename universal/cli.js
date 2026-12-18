@@ -21,14 +21,15 @@ export const HELP_TEXT = `latepost-refiner — 访谈转录精校流水线（Uni
 
 必填:
   --files <路径...>      一或多份转录（.txt/.md/.srt/.docx/.doc/.pptx/.ppt/.xlsx/.pdf 与音频）；
-                         Gemini 版支持各类音频原生直转（含说话人区分）及 .pdf 免装转换器直读；
+                         Gemini 版支持 gemini-transcribe-1 音频直转（≤15 分钟含 8 人说话人分离与词级时间戳，
+                         超长自动回退至 8 小时纯逐字转写）及 .pdf/.doc/.ppt/.pptx 免装转换器直读；
                          DeepSeek 版支持官方 OCR API（.pdf/.doc/.ppt/.pptx）与 ASR API（≤8 MiB/120s
                          16-bit PCM .wav 或 Ogg Opus .ogg；装 ffmpeg 后自动转码分段，无说话人分离）
   --topic <主题>         公司/人物主题（用于交付物文件名）
 
 引擎与性能:
   --provider <名>        gemini | deepseek（留空自动识别：仅设 GEMINI_API_KEY 走 Gemini，否则走 DeepSeek）
-  --profile <档>         Gemini 模型档位：balanced（默认，3.8-flash + 4-hydrogen）| flagship（4-neon）| lite（3.5-flash-lite + 3.8-flash）
+  --profile <档>         Gemini 模型档位：balanced（默认，全 4-hydrogen 分层思考）| flagship（4-hydrogen + 4-neon）| lite（3.5-flash-lite 侦察 + 4-hydrogen 精校）
   --resume               断点续跑：按源文与校对表哈希跳过已通过审计的侦察/精校阶段，也支持直接补跑总结/时间线/逻辑稿
   --no-direct            关闭 API 单轮直通快路径，回退传统多轮 Read/Write 工具循环（仅排查用）
 

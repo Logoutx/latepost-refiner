@@ -90,9 +90,9 @@
       <div id="geminiProfileWrap">
         <label>Gemini 档位</label>
         <select id="geminiProfile">
-          <option value="balanced">均衡（推荐：3.8 Flash + 4 Hydrogen）</option>
-          <option value="flagship">旗舰高精（3.8 Flash + 4 Neon）</option>
-          <option value="lite">极速低价（3.5 Flash-Lite + 3.8 Flash）</option>
+          <option value="balanced">均衡（推荐：全 4 Hydrogen 分层思考）</option>
+          <option value="flagship">旗舰高精（4 Hydrogen + 4 Neon）</option>
+          <option value="lite">低价轻量（3.5 Flash-Lite 侦察 + 4 Hydrogen 精校）</option>
         </select>
       </div>
     </div>
@@ -136,7 +136,7 @@
   <div class="card">
     <h2>输入</h2>
     <div class="filebox" id="filebox" tabindex="0">
-      选择转录或音频文件<br><span class="opt">.txt / .md / .srt / .docx / .pdf / 音频 · Gemini 原生支持长音频与说话人；DeepSeek 支持 OCR（.pdf/.doc/.ppt/.pptx）与 ASR（长音频需装 ffmpeg，无说话人分离）</span>
+      选择转录或音频文件<br><span class="opt">.txt / .md / .srt / .docx / .pdf / 音频 · Gemini 走 Transcribe 1（≤15 分钟含说话人分离，最长 8 小时）与 Gemini 4 直读文档；DeepSeek 支持 OCR 与 ASR（长音频需装 ffmpeg，无说话人分离）</span>
     </div>
     <input type="file" id="files" multiple class="hidden"
            accept=".txt,.md,.srt,.docx,.doc,.pptx,.ppt,.xlsx,.pdf,.mp3,.m4a,.wav,.ogg,.flac,.aac,.webm,text/plain,text/markdown,audio/*">

@@ -98,7 +98,8 @@ test('Codex native helper runs the no-key staged flow with chunked refine, logic
 
   const prepared = prepareNativeRun(args)
   assert.equal(prepared.prompts[0].stage, 'scout')
-  assert.equal(prepared.prompts[0].model, 'gpt-5.4-mini')
+  assert.equal(prepared.prompts[0].model, 'gpt-6-luna')
+  assert.equal(prepared.prompts[0].reasoning_effort, 'medium')
 
   const scout = afterScout(args, {
     '示例访谈': {
@@ -116,7 +117,7 @@ test('Codex native helper runs the no-key staged flow with chunked refine, logic
   const verifyState = JSON.parse(fs.readFileSync(scout.statePath, 'utf8'))
   const verified = afterVerify(args, verifyState, { resolved: [], unresolved: [] }, { suspects: [] })
   assert.equal(verified.refinePrompts.length, 2, 'speed mode chunks the oversized file')
-  assert.ok(verified.refinePrompts.every((p) => p.model === 'gpt-5.5'), 'refine uses the strongest Codex model')
+  assert.ok(verified.refinePrompts.every((p) => p.model === 'gpt-6.3-astra' && p.reasoning_effort === 'low'), 'refine uses gpt-6.3-astra at low effort')
 
   const afterVerifyState = JSON.parse(fs.readFileSync(verified.statePath, 'utf8'))
   const finalPath = afterVerifyState.refinePlan[0].outPath
@@ -135,7 +136,11 @@ test('Codex native helper runs the no-key staged flow with chunked refine, logic
   const afterRefineState = JSON.parse(fs.readFileSync(refined.statePath, 'utf8'))
   const deliver = deliverPrompts(args, afterRefineState)
   const logicPlanPrompt = deliver.prompts.find((p) => p.stage === 'logic-plan')
-  assert.equal(logicPlanPrompt.model, 'gpt-5.5')
+  assert.equal(logicPlanPrompt.model, 'gpt-6.3-astra')
+  const summaryPrompt = deliver.prompts.find((p) => p.stage === 'summary')
+  assert.equal(summaryPrompt.model, 'gpt-6.1-terra')
+  const timelinePrompt = deliver.prompts.find((p) => p.stage === 'timeline')
+  assert.equal(timelinePrompt.model, 'gpt-6.2-sol')
   const planPath = path.join(out, '_codex-native', 'logic-plans', `${safeName('示例访谈')}.json`)
   const logicPlan = afterLogicPlan(args, afterRefineState, [{
     label: '示例访谈',

@@ -7,10 +7,11 @@
 //     no Tavily/Serper/Jina key required.
 //   • Native JSON Schema Structured Outputs (responseMimeType + responseJsonSchema) for single-turn
 //     Scout / Dedup / Metadata / Verify fast-path.
-//   • systemInstruction separation to maximize automatic 90% implicit context caching across chunks & files.
+//   • systemInstruction separation to maximize automatic 95% implicit context caching on Gemini 4.
 //   • Raw candidate.content replay in multi-turn tool loops to preserve thoughtSignature (required by Gemini 3/4).
 //   • thinkingLevel calibration per stage (LOW mechanical, MEDIUM verify/dedup, HIGH refine/deliverables).
-//   • Native PDF & audio ingestion (inlineData ≤ 18MB, Files API with automatic cleanup for larger files).
+//   • Dedicated `gemini-transcribe-1` (Interactions API v1beta) for audio transcription (up to 8h, 8-speaker
+//     diarization ≤15m with automatic fallback, word timestamps, custom vocabulary) + native PDF/Office extraction.
 
 import fs from 'node:fs'
 import os from 'node:os'
@@ -37,10 +38,16 @@ import {
   makePipeline,
 } from './shared.js'
 
+export const GEMINI_TRANSCRIBE_MODEL = 'gemini-transcribe-1'
+
+// Avoids the 2027-01-01 price inversion where gemini-3.8-flash doubles to $1.50/$7.50 (2× higher cache-read
+// cost than gemini-4-hydrogen). `balanced` uses gemini-4-hydrogen across tiers with thinkingLevel calibration;
+// `flagship` upgrades writing tiers to gemini-4-neon; `lite` keeps gemini-3.5-flash-lite ONLY for haiku
+// (never refine) and uses gemini-4-hydrogen for judgment tiers.
 export const GEMINI_PROFILES = Object.freeze({
-  balanced: Object.freeze({ haiku: 'gemini-3.8-flash', sonnet: 'gemini-3.8-flash', opus: 'gemini-4-hydrogen' }),
-  flagship: Object.freeze({ haiku: 'gemini-3.8-flash', sonnet: 'gemini-4-hydrogen', opus: 'gemini-4-neon' }),
-  lite: Object.freeze({ haiku: 'gemini-3.5-flash-lite', sonnet: 'gemini-3.8-flash', opus: 'gemini-3.8-flash' }),
+  balanced: Object.freeze({ haiku: 'gemini-4-hydrogen', sonnet: 'gemini-4-hydrogen', opus: 'gemini-4-hydrogen' }),
+  flagship: Object.freeze({ haiku: 'gemini-4-hydrogen', sonnet: 'gemini-4-hydrogen', opus: 'gemini-4-neon' }),
+  lite: Object.freeze({ haiku: 'gemini-3.5-flash-lite', sonnet: 'gemini-4-hydrogen', opus: 'gemini-4-hydrogen' }),
 })
 
 export const GEMINI_MODELS = GEMINI_PROFILES.balanced
@@ -52,6 +59,7 @@ export const GEMINI_MODEL_IDS = Object.freeze([
   'gemini-4-hydrogen',
   'gemini-4-neon',
   'gemini-4-carbon',
+  'gemini-transcribe-1',
   'gemini-2.5-flash',
   'gemini-2.5-pro',
 ])
@@ -74,6 +82,9 @@ export const GEMINI_SOURCE_PROTECTION_NOTE = '信源保护提示：Gemini API �
 
 export const GEMINI_MEDIA_MIME = Object.freeze({
   '.pdf': 'application/pdf',
+  '.doc': 'application/msword',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   '.mp3': 'audio/mpeg',
   '.m4a': 'audio/mp4',
   '.mp4': 'audio/mp4',
@@ -83,6 +94,108 @@ export const GEMINI_MEDIA_MIME = Object.freeze({
   '.aac': 'audio/aac',
   '.webm': 'audio/webm',
 })
+
+const CJK_OR_FULLWIDTH_RE = /[\u3400-\u9fff\u3000-\u303f\uff00-\uffef]/
+
+export function formatTranscribeOffset(offset) {
+  if (offset == null) return ''
+  const m = String(offset).trim().match(/^(\d+(?:\.\d+)?)s?$/i)
+  if (!m) return ''
+  const totalSec = Math.max(0, Math.floor(Number(m[1])))
+  const h = Math.floor(totalSec / 3600)
+  const min = Math.floor((totalSec % 3600) / 60)
+  const sec = totalSec % 60
+  const pad = (n) => String(n).padStart(2, '0')
+  return h > 0 ? `${pad(h)}:${pad(min)}:${pad(sec)}` : `${pad(min)}:${pad(sec)}`
+}
+
+function joinTranscriptTokens(tokens) {
+  let out = ''
+  for (const raw of tokens) {
+    const tok = String(raw || '').trim()
+    if (!tok) continue
+    if (!out) { out = tok; continue }
+    const prev = out[out.length - 1]
+    const next = tok[0]
+    const needsSpace = !CJK_OR_FULLWIDTH_RE.test(prev) && !CJK_OR_FULLWIDTH_RE.test(next) && !/^[,.;:!?)]/.test(next)
+    out += needsSpace ? ` ${tok}` : tok
+  }
+  return out.trim()
+}
+
+// Convert a Gemini Transcribe 1 Interactions API response (word_info annotations with spk:N + start_offset,
+// or plain output_text when diarization is disabled) into LatePost-Refiner's `说话人 N MM:SS` transcript format.
+export function formatTranscribeInteraction(response) {
+  const words = []
+  const steps = Array.isArray(response?.steps) ? response.steps : []
+  for (const step of steps) {
+    for (const content of Array.isArray(step?.content) ? step.content : []) {
+      for (const ann of Array.isArray(content?.annotations) ? content.annotations : []) {
+        if (ann && ann.type === 'word_info') words.push(ann)
+      }
+    }
+  }
+  if (!words.length && Array.isArray(response?.outputs)) {
+    for (const item of response.outputs) {
+      for (const ann of Array.isArray(item?.annotations) ? item.annotations : []) {
+        if (ann && ann.type === 'word_info') words.push(ann)
+      }
+    }
+  }
+  const hasSpeakers = words.some((w) => w && typeof w.speaker === 'string' && w.speaker.trim())
+  if (hasSpeakers) {
+    const speakerIds = new Map()
+    const labelFor = (raw) => {
+      const key = String(raw || '').trim()
+      if (!speakerIds.has(key)) {
+        const m = key.match(/(\d+)$/)
+        const num = m ? (Number(m[1]) + 1) : (speakerIds.size + 1)
+        speakerIds.set(key, `说话人 ${num}`)
+      }
+      return speakerIds.get(key)
+    }
+    const turns = []
+    for (const w of words) {
+      const spk = (w.speaker && String(w.speaker).trim()) || (turns.length ? turns[turns.length - 1].speakerKey : 'spk:0')
+      const last = turns[turns.length - 1]
+      if (!last || last.speakerKey !== spk) {
+        turns.push({ speakerKey: spk, label: labelFor(spk), start: formatTranscribeOffset(w.start_offset), tokens: [w.text] })
+      } else {
+        if (!last.start && w.start_offset) last.start = formatTranscribeOffset(w.start_offset)
+        last.tokens.push(w.text)
+      }
+    }
+    const formatted = turns
+      .map((t) => {
+        const body = joinTranscriptTokens(t.tokens)
+        if (!body) return ''
+        return `${t.label}${t.start ? ` ${t.start}` : ''}\n${body}`
+      })
+      .filter(Boolean)
+      .join('\n\n')
+    if (formatted) return formatted
+  }
+  const fallbackText = String(response?.output_text || '').trim()
+  if (fallbackText) return fallbackText
+  if (words.length) return joinTranscriptTokens(words.map((w) => w.text))
+  return ''
+}
+
+// Extract up to 1,000 domain terms (topic, quoted/delimited terms, Latin/mixed identifiers) for Transcribe 1.
+export function extractCustomVocabulary({ topic = '', background = '', customVocabulary = [] } = {}) {
+  const seen = new Set()
+  const add = (term) => {
+    const clean = String(term || '').trim()
+    if (!clean || clean.length < 2 || clean.length > 64 || seen.has(clean)) return
+    if (seen.size < 1000) seen.add(clean)
+  }
+  for (const t of Array.isArray(customVocabulary) ? customVocabulary : []) add(t)
+  if (topic && topic !== 'untitled') add(topic)
+  const bg = String(background || '')
+  for (const m of bg.matchAll(/[「『“"《]([^」』”"》]{2,32})[」』”"》]/g)) add(m[1])
+  for (const m of bg.matchAll(/\b[A-Za-z][A-Za-z0-9._+-]{1,31}\b/g)) add(m[0])
+  return [...seen]
+}
 
 const INLINE_MEDIA_LIMIT_BYTES = 18 * 1024 * 1024
 const SAFETY_FINISH_REASONS = new Set(['SAFETY', 'RECITATION', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII'])
@@ -242,7 +355,7 @@ export function makeGeminiEngine(opts = {}) {
 
   const phase = (title) => (onPhase ? onPhase(title) : process.stderr.write(`\n▸ ${title}\n`))
   const log = (msg) => (onLog ? onLog(msg) : process.stderr.write(`  ${msg}\n`))
-  const client = opts.client || new GoogleGenAI({ apiKey })
+  const client = opts.client || new GoogleGenAI({ apiKey, httpOptions: { apiVersion: 'v1beta' } })
   const limit = pLimit(concurrency)
   let safeFilePolicy = makeFilePolicy(filePolicy)
   const setFilePolicy = (nextPolicy) => { safeFilePolicy = makeFilePolicy(nextPolicy) }
@@ -604,12 +717,32 @@ export function makeGeminiEngine(opts = {}) {
     throw agentError('AGENT_TURN_LIMIT', `${label || 'agent'} 达到工具循环上限（${MAX_TURNS}）`, false, lastProviderSignal)
   }
 
-  // ---- Native Multimodal PDF & Audio Ingestion ----
+  function recordInteractionUsage(modelId, res) {
+    const u = res && (res.usage || res.usageMetadata)
+    if (!u || typeof u !== 'object') return
+    const input = Number(u.total_input_tokens ?? u.input_tokens ?? u.promptTokenCount ?? 0)
+    const output = Number(u.total_output_tokens ?? u.output_tokens ?? u.candidatesTokenCount ?? 0)
+    const cacheRead = Number(u.total_cached_tokens ?? u.cached_tokens ?? u.cachedContentTokenCount ?? 0)
+    if (!input && !output) return
+    usage.input += input
+    usage.output += output
+    usage.cacheRead += cacheRead
+    const key = modelId || GEMINI_TRANSCRIBE_MODEL
+    const row = usage.byModel[key] || { input: 0, output: 0, thoughts: 0, cacheRead: 0 }
+    row.input += input
+    row.output += output
+    row.cacheRead += cacheRead
+    usage.byModel[key] = row
+  }
+
+  // ---- Native Multimodal Document & Audio Ingestion ----
   async function transcribeMedia(filePath, {
     mimeType,
     model = 'haiku',
     topic = '',
     background = '',
+    customVocabulary = [],
+    useTranscribeApi = true,
     label = 'transcribe',
   } = {}) {
     return limit(async () => {
@@ -618,7 +751,8 @@ export function makeGeminiEngine(opts = {}) {
       const resolvedMime = mimeType || GEMINI_MEDIA_MIME[ext]
       if (!resolvedMime) throw new Error(`Gemini 多模态不支持的文件格式：${ext || abs}`)
       const isAudio = resolvedMime.startsWith('audio/')
-      const modelId = resolveGeminiModel(model, profile)
+      const canUseTranscribe = isAudio && useTranscribeApi !== false && Boolean(client.interactions && typeof client.interactions.create === 'function')
+      const modelId = canUseTranscribe ? GEMINI_TRANSCRIBE_MODEL : resolveGeminiModel(model, profile)
       const stat = fs.statSync(abs)
       let uploadedFile = null
       let mediaPart
@@ -627,6 +761,55 @@ export function makeGeminiEngine(opts = {}) {
       usage.agents += 1
       emitAgentEvent({ ...baseEvent, status: 'started' })
       try {
+        if (canUseTranscribe) {
+          let audioInput
+          if (client.files && typeof client.files.upload === 'function') {
+            uploadedFile = await client.files.upload({ file: abs, config: { mimeType: resolvedMime } })
+            let fileState = uploadedFile
+            for (let i = 0; i < 60 && fileState?.state === 'PROCESSING'; i += 1) {
+              await wait(1000)
+              if (typeof client.files.get === 'function') fileState = await client.files.get({ name: fileState.name })
+            }
+            if (fileState?.state === 'FAILED') throw new Error(`Gemini Files API 处理失败：${path.basename(abs)}`)
+            audioInput = { type: 'audio', uri: fileState.uri, mime_type: fileState.mimeType || resolvedMime }
+          } else if (stat.size <= INLINE_MEDIA_LIMIT_BYTES) {
+            audioInput = { type: 'audio', data: fs.readFileSync(abs).toString('base64'), mime_type: resolvedMime }
+          } else {
+            throw new Error(`文件 ${path.basename(abs)} 超过 18MB 且当前 client 不支持 Files API 上传`)
+          }
+          const vocab = extractCustomVocabulary({ topic, background, customVocabulary })
+          const callTranscribe = async (withDiarization) => {
+            const transcription_config = {
+              mode: withDiarization
+                ? { type: 'verbatim', diarization_mode: 'speaker', timestamp_granularities: ['word'] }
+                : { type: 'verbatim', timestamp_granularities: ['word'] },
+              ...(vocab.length ? { custom_vocabulary: vocab } : {}),
+            }
+            return await client.interactions.create({
+              model: GEMINI_TRANSCRIBE_MODEL,
+              input: [audioInput],
+              generation_config: { transcription_config },
+            })
+          }
+          let res
+          try {
+            res = await callTranscribe(true)
+          } catch (err) {
+            const msg = String((err && err.message) || err || '')
+            if (/diariz|15\s*min|duration|too\s+long|exceed/i.test(msg)) {
+              log(`⚠ Gemini Transcribe 1：${path.basename(abs)} 超过 15 分钟说话人分离上限，自动关闭说话人分离重跑（支持最长 8 小时逐字转写）`)
+              res = await callTranscribe(false)
+            } else {
+              throw err
+            }
+          }
+          recordInteractionUsage(GEMINI_TRANSCRIBE_MODEL, res)
+          const text = stripOuterCodeFence(formatTranscribeInteraction(res))
+          if (!text) throw agentError('MODEL_EMPTY_CONTENT', `${baseEvent.label} 返回空转写文本`, true)
+          emitAgentEvent({ ...baseEvent, status: 'completed' })
+          return text
+        }
+
         if (stat.size <= INLINE_MEDIA_LIMIT_BYTES) {
           mediaPart = { inlineData: { mimeType: resolvedMime, data: fs.readFileSync(abs).toString('base64') } }
         } else {
@@ -650,7 +833,7 @@ export function makeGeminiEngine(opts = {}) {
 2. 准确区分不同说话人，每轮发言用 \`说话人 1 MM:SS\` / \`说话人 2 MM:SS\`（若音频中明确自报姓名可直接写姓名 + 时间码）作为行首，换行写该轮发言正文。
 3. 听不清或拿不准的人名/公司名/术语保留发音并在其后标 \`（音）\`，绝不臆造。
 4. 直接输出转写文本本身，不要前言或总结。${topic ? `\n采访主题：${topic}` : ''}${background ? `\n采访背景：${background}` : ''}`
-          : `请将这份 PDF 文档的全部正文内容**逐字忠实提取**为纯 Markdown 文本，供后续精校流水线使用。
+          : `请将这份文档的全部正文内容**逐字忠实提取**为纯 Markdown 文本，供后续精校流水线使用。
 要求：
 1. 保留原有发言人标签、时间码、段落边界、全部数字与事实细节，绝不摘要或删节。
 2. 忽略页眉、页脚、纯页码等版式噪音。
