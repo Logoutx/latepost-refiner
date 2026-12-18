@@ -78,7 +78,7 @@ run_workflow(
 ```
 
 `workflow.py` 会自动完成：
-- 模型分层：`scout` / `verify` / `dedup` 走 `"flash"`，`summary` / `timeline` 走 `"pro"`，`refine` / `logic` 走 `"inherit"`（当前最强模型）；
+- 模型分层：`scout` / `verify` / `dedup` / `summary` 走 `"flash"`（`gemini-4-hydrogen`），`refine` / `logic` / `timeline` 走 `"inherit"`（当前最强模型，如 `gemini-4-neon`）；
 - 确定性合并聚类、弱称呼保护、两把钥匙与汉字原文证据检查、校对表落盘；
 - 精校完成后自动调用 `scripts/audit_refined.mjs` 做源比对忠实性审计（含 `content_gap` 标记与源行号/时间码锚点），仅当正文全部过审才生成 `logic` / `summary` / `timeline`；
 - 输出 `<out>/review.md` 与 `<out>/run.json`。

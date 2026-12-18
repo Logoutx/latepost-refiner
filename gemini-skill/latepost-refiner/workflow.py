@@ -36,10 +36,8 @@ def _ag_model_for(entry: dict) -> str:
     if tier in ("flash_lite", "flash", "pro", "inherit"):
         return tier
     stage = entry.get("stage", "")
-    if stage in ("scout", "stitch", "check", "verify", "dedup"):
+    if stage in ("scout", "stitch", "check", "verify", "dedup", "summary"):
         return "flash"
-    if stage in ("summary", "timeline"):
-        return "pro"
     return "inherit"
 
 

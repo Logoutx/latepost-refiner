@@ -29,6 +29,13 @@ const DEEPSEEK_PRO_PRICE = Object.freeze({
   peak: Object.freeze({ inMiss: 1.32, inHit: 0.044, out: 3.96 }),
 })
 
+const GEMINI_38_FLASH_PRICE = Object.freeze({
+  // $0.75 / $0.075 / $3.75 promotional rate through 2026-12-31; doubles to $1.50 / $0.15 / $7.50 on 2027-01-01.
+  inMiss: 1.50, inHit: 0.15, out: 7.50,
+  promoUntil: '2027-01-01T00:00:00Z',
+  promo: Object.freeze({ inMiss: 0.75, inHit: 0.075, out: 3.75 }),
+})
+
 export const PRICES = {
   deepseek: {
     'deepseek-flash': DEEPSEEK_FLASH_PRICE,
@@ -40,11 +47,15 @@ export const PRICES = {
   },
   gemini: {
     'gemini-3.5-flash-lite': { inMiss: 0.30, inHit: 0.03, out: 2.50 },
-    'gemini-3.6-flash': { inMiss: 0.75, inHit: 0.075, out: 3.75 },
-    'gemini-3.8-flash': { inMiss: 0.75, inHit: 0.075, out: 3.75 },
-    'gemini-4-hydrogen': { inMiss: 1.50, inHit: 0.15, out: 7.50 },
-    'gemini-4-neon': { inMiss: 3.00, inHit: 0.30, out: 15.00 },
-    'gemini-4-carbon': { inMiss: 4.00, inHit: 0.40, out: 20.00 },
+    'gemini-3.6-flash': GEMINI_38_FLASH_PRICE,
+    'gemini-3.8-flash': GEMINI_38_FLASH_PRICE,
+    // Gemini 4 cache read is 5% (95% discount); starting 2027-01-12 cache writes bill at 1.25× base input.
+    'gemini-4-hydrogen': { inMiss: 1.50, inHit: 0.075, out: 7.50, cacheWriteFrom: '2027-01-12T00:00:00Z', cacheWriteMult: 1.25 },
+    'gemini-4-neon': { inMiss: 3.00, inHit: 0.15, out: 15.00, cacheWriteFrom: '2027-01-12T00:00:00Z', cacheWriteMult: 1.25 },
+    'gemini-4-carbon': { inMiss: 4.00, inHit: 0.20, out: 20.00, cacheWriteFrom: '2027-01-12T00:00:00Z', cacheWriteMult: 1.25 },
+    // Dedicated speech-to-text (~$0.0019/min audio in + ~$0.0013/min text out ≈ $0.19/hour).
+    'gemini-transcribe-1': { inMiss: 1.25, inHit: 1.25, out: 7.50 },
+    // Deprecated 2.5 ids kept for historical runlogs (auto-routed by Google to 3.5-flash-lite / 3.8-flash).
     'gemini-2.5-flash': { inMiss: 0.30, inHit: 0.03, out: 2.50 },
     'gemini-2.5-pro': { inMiss: 1.25, inHit: 0.125, out: 10.00 },
   },
@@ -56,6 +67,7 @@ export const TOOL_PRICES = Object.freeze({
   deepseekOcrPerPage: 0.000225,      // $0.225 / 1,000 successful pages
   deepseekAsrPerHourList: 0.116,     // $0.116 / hour list ($0.058 / hour limited-time promo)
   deepseekAsrPerHourPromo: 0.058,
+  geminiGroundingOveragePerRequest: 0.014, // 5,000 free/mo shared across Gemini 3+, then $14 / 1,000 (1,500/day cap)
 })
 
 // DeepSeek peak hours: Mon–Fri 01:00–04:00 & 06:00–10:00 UTC (09:00–12:00 & 14:00–18:00 UTC+8).
@@ -74,15 +86,25 @@ const round6 = (n) => Math.round(n * 1e6) / 1e6 // 6dp — sub-cent runs would o
 const round8 = (n) => Math.round(n * 1e8) / 1e8 // Jina can be below $0.000001 on a short page
 const round1 = (n) => Math.round(n * 10) / 10
 
-const providerPrice = (provider, modelId, usePeak = false) => {
+const providerPrice = (provider, modelId, { usePeak = false, atMs = NaN } = {}) => {
   const row = (PRICES[provider] && PRICES[provider][modelId]) || null
   if (!row) return null
-  return (usePeak && row.peak) ? row.peak : row
+  if (usePeak && row.peak) return row.peak
+  if (provider === 'gemini' && row.promo && row.promoUntil && Number.isFinite(atMs) && atMs < Date.parse(row.promoUntil)) {
+    return row.promo
+  }
+  return row
+}
+
+const cacheWriteCost = (row, cacheWriteTokens, atMs) => {
+  if (!cacheWriteTokens || !row || !row.cacheWriteMult || !row.cacheWriteFrom) return 0
+  if (!Number.isFinite(atMs) || atMs < Date.parse(row.cacheWriteFrom)) return 0
+  return (cacheWriteTokens * row.inMiss * row.cacheWriteMult) / 1e6
 }
 
 // provider: 'deepseek' | 'gemini' (only these two have price data — anything else returns null); models:
 // tier→model-id map or null; usage: {input, output, cacheRead, cacheWrite, ...};
-// opts: { at?: Date|string|number, peak?: boolean } — omitted defaults to deterministic off-peak base rate.
+// opts: { at?: Date|string|number, peak?: boolean } — omitted defaults to deterministic base rate.
 // Returns {value, currency:'USD', note} — note is null for an exact per-model computation at base rate, or a
 // short string (e.g. 'mixed-tier approximation') — or plain `null` when there is no price data.
 export function estimateCost(provider, models, usage, opts = {}) {
@@ -90,8 +112,10 @@ export function estimateCost(provider, models, usage, opts = {}) {
   const input = u.input || 0
   const output = u.output || 0
   const cacheRead = u.cacheRead || 0
+  const cacheWrite = u.cacheWrite || 0
 
   if (provider === 'deepseek' || provider === 'gemini') {
+    const atMs = opts.at != null ? (opts.at instanceof Date ? opts.at.getTime() : Date.parse(String(opts.at))) : NaN
     const usePeak = provider === 'deepseek'
       && (typeof opts.peak === 'boolean' ? opts.peak : (opts.at != null ? isDeepSeekPeakHour(opts.at) : false))
     const formatNote = (baseNote) => {
@@ -104,36 +128,38 @@ export function estimateCost(provider, models, usage, opts = {}) {
     if (byModel && Object.keys(byModel).length) {
       let value = 0
       for (const [modelId, row0] of Object.entries(byModel)) {
-        const price = providerPrice(provider, modelId, usePeak)
+        const price = providerPrice(provider, modelId, { usePeak, atMs })
         if (!price) return null
         const row = row0 || {}
         const rowInput = row.input || 0
         const rowCache = row.cacheRead || 0
+        const rowWrite = row.cacheWrite || 0
         value += (Math.max(0, rowInput - rowCache) * price.inMiss + rowCache * price.inHit + (row.output || 0) * price.out) / 1e6
+        value += cacheWriteCost(price, rowWrite, atMs)
       }
       return { value: round6(value), currency: 'USD', note: formatNote(null) }
     }
     if (!models || typeof models !== 'object') return null
     const ids = [...new Set(Object.values(models).filter(Boolean))]
     if (!ids.length) return null
-    const rows = ids.map((id) => [id, providerPrice(provider, id, usePeak)])
+    const rows = ids.map((id) => [id, providerPrice(provider, id, { usePeak, atMs })])
     if (rows.some(([, row]) => !row)) return null // any tier's model has no price row → decline to guess
 
     const fresh = Math.max(0, input - cacheRead) // input includes cacheRead as a subset
 
     if (ids.length === 1) {
       const [, row] = rows[0]
-      const value = round6((fresh * row.inMiss + cacheRead * row.inHit + output * row.out) / 1e6)
+      const value = round6((fresh * row.inMiss + cacheRead * row.inHit + output * row.out) / 1e6 + cacheWriteCost(row, cacheWrite, atMs))
       return { value, currency: 'USD', note: formatNote(null) }
     }
 
     // Mixed tiers (e.g. flash for mechanical stages, pro/hydrogen for writing): usage is aggregated across the
     // whole run and cannot be split per model. Approximate with the WRITING-stage (opus tier) model's
     // rate for output tokens, and the cheaper of the models actually used for input tokens.
-    const writingId = models.opus && providerPrice(provider, models.opus, usePeak) ? models.opus : ids[0]
-    const writingRow = providerPrice(provider, writingId, usePeak)
+    const writingId = models.opus && providerPrice(provider, models.opus, { usePeak, atMs }) ? models.opus : ids[0]
+    const writingRow = providerPrice(provider, writingId, { usePeak, atMs })
     const cheaperRow = rows.map(([, row]) => row).reduce((a, b) => (b.inMiss < a.inMiss ? b : a))
-    const value = round6((fresh * cheaperRow.inMiss + cacheRead * cheaperRow.inHit + output * writingRow.out) / 1e6)
+    const value = round6((fresh * cheaperRow.inMiss + cacheRead * cheaperRow.inHit + output * writingRow.out) / 1e6 + cacheWriteCost(cheaperRow, cacheWrite, atMs))
     return { value, currency: 'USD', note: formatNote('mixed-tier approximation') }
   }
 
@@ -183,7 +209,7 @@ export function buildRunLogEntry({ params = {}, result = {}, provider = null, mo
       : effectiveSearchProvider === 'deepseek-search'
         ? 'DeepSeek Search API: $0.75 / 1,000 successful searches'
         : effectiveSearchProvider === 'google-grounding'
-          ? `Gemini built-in Google Search Grounding (${(groundingTelemetry && groundingTelemetry.webSearchQueries) || 0} queries)`
+          ? `Gemini built-in Google Search Grounding (${(groundingTelemetry && groundingTelemetry.webSearchQueries) || 0} queries; 5,000 free/mo shared, then $14 / 1,000)`
           : 'No search provider configured'
   const searchEstCost = { value: round6(searchBilled * searchRate), currency: 'USD', note: searchNote }
   const readerTokens = (webTelemetry && webTelemetry.fetchJinaTokens) || 0

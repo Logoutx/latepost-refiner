@@ -443,3 +443,19 @@ test('provenance-aware attribution detects substantive content moved to another 
   assert.ok(attribution.mismatches >= 1)
   assert.match(attribution.samples[0].text, /T00000[12]/u)
 })
+
+test('validateOutputBlockEnvelope tolerates optional whitespace inside block open/close comment markers', () => {
+  const source = '记者：先聊聊背景。\n\n受访者：我们去年完成了首轮交付。'
+  const contract = buildTurnContract(source)
+  const raw = envelope(`
+<!--LRB_OUTPUT_BLOCK sources=T000001 disposition=keep-->
+先聊聊背景。
+<!--/LRB_OUTPUT_BLOCK-->
+<!-- LRB_OUTPUT_BLOCK sources=T000002 disposition=keep -->
+我们去年完成了首轮交付。
+<!-- /LRB_OUTPUT_BLOCK-->
+`)
+  const validated = validateOutputBlockEnvelope(raw, contract)
+  assert.equal(validated.ok, true, validated.message || '')
+  assert.equal(validated.blocks.length, 2)
+})

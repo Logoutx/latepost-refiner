@@ -66,7 +66,7 @@ export class JobConfigError extends Error {
 
 const MODEL_VALUES = new Set(['haiku', 'sonnet', 'opus', ...DEEPSEEK_MODEL_IDS, ...GEMINI_MODEL_IDS])
 export const SUPPORTED_PROVIDERS = new Set(['deepseek', 'gemini'])
-export const AUDIO_EXT = new Set(Object.keys(GEMINI_MEDIA_MIME).filter((ext) => ext !== '.pdf'))
+export const AUDIO_EXT = new Set(Object.entries(GEMINI_MEDIA_MIME).filter(([, mime]) => mime.startsWith('audio/')).map(([ext]) => ext))
 
 export function normalizeModelOverrides(models, provider = null) {
   if (models == null) return {}
@@ -120,7 +120,7 @@ export const CONVERT_EXT = new Set(['.docx', '.doc', '.pptx', '.ppt', '.xlsx', '
 export const HEADING_RE = /^(#{1,3}\s|【.+】\s*$|第[一二三四五六七八九十0-9]+[、.．]\s*\S)/m
 // Strip a leading date prefix (2025-02-21_ / 2025-02-21 ) from a filename stem for the title.
 export const deriveTitle = (src) => path.basename(src, path.extname(src)).replace(/^\d{4}-\d{2}-\d{2}[_\s]+/, '').trim()
-const DEFAULT_OCR_FALLBACK_EXT = new Set(['.pdf'])
+const DEFAULT_OCR_FALLBACK_EXT = new Set(['.pdf', '.doc', '.ppt', '.pptx'])
 
 export async function convertToMarkdown(src, workDir, { mediaTranscriber, mediaLabel = 'Gemini', ocrFallbackExts = DEFAULT_OCR_FALLBACK_EXT, topic, background, onNotice } = {}) {
   const ext = path.extname(src).toLowerCase()
@@ -162,7 +162,7 @@ export async function convertToMarkdown(src, workDir, { mediaTranscriber, mediaL
       fs.writeFileSync(dest, `${String(md || '').trim()}\n`, 'utf8')
       return dest
     }
-    throw new Error(`无法转换 ${path.basename(src)} → markdown：.doc/.ppt/.pptx/.xlsx/.pdf 需要 markitdown（跑一次 scripts/setup-converters.sh 装好，或 pipx install markitdown，置于 PATH；Gemini 引擎可免装转换器直读 .pdf，DeepSeek 引擎可走 OCR API 直读 .pdf/.doc/.ppt/.pptx）；.docx 已内置 mammoth、无需外部工具。原始错误：${e.message}`)
+    throw new Error(`无法转换 ${path.basename(src)} → markdown：.doc/.ppt/.pptx/.xlsx/.pdf 需要 markitdown（跑一次 scripts/setup-converters.sh 装好，或 pipx install markitdown，置于 PATH；Gemini 4 与 DeepSeek OCR 均支持免装转换器直读 .pdf/.doc/.ppt/.pptx）；.docx 已内置 mammoth、无需外部工具。原始错误：${e.message}`)
   }
 }
 
@@ -653,10 +653,8 @@ export async function runJob(params, { onPhase, onLog, onNotice } = {}) {
   const hasMediaTranscriber = params.__engine
     ? typeof params.__engine.transcribeMedia === 'function'
     : (resolvedProvider === 'gemini' || resolvedProvider === 'deepseek')
-  const mediaLabel = mediaProvider === 'deepseek' ? 'DeepSeek OCR/ASR' : 'Gemini'
-  const ocrFallbackExts = mediaProvider === 'deepseek'
-    ? new Set(['.pdf', '.doc', '.ppt', '.pptx'])
-    : DEFAULT_OCR_FALLBACK_EXT
+  const mediaLabel = mediaProvider === 'deepseek' ? 'DeepSeek OCR/ASR' : 'Gemini 4 / Transcribe 1'
+  const ocrFallbackExts = DEFAULT_OCR_FALLBACK_EXT
   const lazyMediaTranscriber = hasMediaTranscriber
     ? async (filePath, opts) => {
         const s = ensureEngine()

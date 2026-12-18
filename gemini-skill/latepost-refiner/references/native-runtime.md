@@ -17,13 +17,14 @@
 | 阶段 | 执行位置 | 默认模型建议 | Antigravity `run_workflow` tier |
 |---|---|---|---|
 | Pre-flight / SRT 归一化 / 合并聚类 | 本地 `scripts/gemini-native.mjs`（零模型调用） | — | — |
-| Scout（侦察） | 原生子代理（每份并行） | `gemini-3.8-flash`（low） | `flash` |
-| Verify（联网核实） | 原生子代理 + 内置搜索（无需 Tavily） | `gemini-3.8-flash`（medium） | `flash` |
-| Dedup（语义同指排查） | 原生子代理 | `gemini-3.8-flash`（medium） | `flash` |
+| Scout（侦察） | 原生子代理（每份并行） | `gemini-4-hydrogen`（low） | `flash` |
+| Verify（联网核实） | 原生子代理 + 内置搜索（无需 Tavily） | `gemini-4-hydrogen`（medium） | `flash` |
+| Dedup（语义同指排查） | 原生子代理 | `gemini-4-hydrogen`（medium） | `flash` |
 | Refine（逐份精校） | 原生子代理（长稿可选 `chunkMode: "speed"` 并行） | `gemini-4-neon`（high） | `inherit` |
 | Audit & Anchors（源比对审计） | 本地 `scripts/audit_refined.mjs`（零模型调用） | — | — |
 | Logic（逻辑重排） | 两段式 `logic-plan` → 确定性方案审计 → `logic` 写作 | `gemini-4-neon`（high） | `inherit` |
-| Summary / Timeline | 原生子代理（时间线走内置搜索） | `gemini-4-hydrogen`（high） | `pro` |
+| Summary（总结） | 原生子代理 | `gemini-4-hydrogen`（high） | `flash` |
+| Timeline（时间线） | 原生子代理（走内置搜索） | `gemini-4-neon`（high） | `inherit` |
 | Review / Manifest | 本地 `universal/artifacts.js` | — | — |
 
 可在 `args.geminiModels` 中按阶段覆盖模型配置，例如：
@@ -31,7 +32,7 @@
 ```json
 {
   "geminiModels": {
-    "refine": { "model": "gemini-4-hydrogen", "thinking_level": "high", "antigravity_model": "pro" }
+    "refine": { "model": "gemini-4-hydrogen", "thinking_level": "high", "antigravity_model": "flash" }
   }
 }
 ```

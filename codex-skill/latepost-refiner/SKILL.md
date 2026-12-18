@@ -16,11 +16,11 @@ Read [references/native-runtime.md](references/native-runtime.md) when:
 - Using no-key scout, verify, refine, logic, summary, or timeline stages.
 - Explaining the generated prompt manifests, local audit, quality scorecard, `review.md`, or `run.json`.
 
-Codex-native model policy: use `gpt-5.4-mini` for mechanical scout/check/stitch work, `gpt-5.4` for verify/dedup/summary, and `gpt-5.5` for quality-critical refine, logic planning, and logic writing. `verifyDepth: deep` should keep web verification on the native browsing path and surface unresolved items rather than asking for external search/reader keys.
+Codex-native model policy: use `gpt-6-luna` for mechanical scout/check/stitch work, `gpt-6.1-terra` for verify/dedup/summary, `gpt-6.2-sol` for timeline, and `gpt-6.3-astra` (low reasoning by default; override to `gpt-6.2-sol` if a plan lacks Astra or needs 500K context) for quality-critical refine, logic planning, and logic writing. `verifyDepth: deep` should keep web verification on the native browsing path and surface unresolved items rather than asking for external search/reader keys.
 
 ## Universal Runtime Fallback
 
-Use [references/universal-runtime.md](references/universal-runtime.md) for the local web app or CLI, non-Codex users, or when the user explicitly wants CLI/web execution with a `DEEPSEEK_API_KEY`. Its web verification is Tavily-first, with Serper and Jina as optional fallbacks. This fallback is useful, but it is not the primary Codex path.
+Use [references/universal-runtime.md](references/universal-runtime.md) for the local web app or CLI, non-Codex users, or when the user explicitly wants CLI/web execution with `GEMINI_API_KEY` or `DEEPSEEK_API_KEY`. DeepSeek defaults to its own Search/Fetch APIs (with optional Tavily/Serper/Jina overrides), and Gemini uses built-in Google Search Grounding. This fallback is useful, but it is not the primary Codex path.
 
 ## Opening Questions
 

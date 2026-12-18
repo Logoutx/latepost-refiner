@@ -7,12 +7,16 @@ import {
   makeGeminiEngine,
   GEMINI_MODELS,
   GEMINI_PROFILES,
+  GEMINI_TRANSCRIBE_MODEL,
   GEMINI_REFINE_CHAR_BUDGET,
   GEMINI_SOURCE_PROTECTION_NOTE,
   resolveGeminiModel,
   resolveGeminiRouting,
   parseGeminiCachedTokens,
   thinkingLevelFor,
+  formatTranscribeOffset,
+  formatTranscribeInteraction,
+  extractCustomVocabulary,
 } from '../engines/gemini.js'
 import { selectEngine, resolveProvider } from '../universal/jobs.js'
 import { estimateCost, buildRunLogEntry } from '../universal/runlog.js'
@@ -58,18 +62,19 @@ function geminiRes({
 
 test('Gemini profiles, model routing, thinkingLevel, and refine budgets behave as documented', () => {
   assert.deepEqual(GEMINI_MODELS, GEMINI_PROFILES.balanced)
-  assert.equal(resolveGeminiModel('haiku', 'balanced'), 'gemini-3.8-flash')
+  assert.equal(resolveGeminiModel('haiku', 'balanced'), 'gemini-4-hydrogen')
   assert.equal(resolveGeminiModel('opus', 'balanced'), 'gemini-4-hydrogen')
   assert.equal(resolveGeminiModel('opus', 'flagship'), 'gemini-4-neon')
   assert.equal(resolveGeminiModel('haiku', 'lite'), 'gemini-3.5-flash-lite')
+  assert.equal(resolveGeminiModel('opus', 'lite'), 'gemini-4-hydrogen')
   assert.equal(resolveGeminiModel('gemini-4-carbon', 'balanced'), 'gemini-4-carbon')
   assert.deepEqual(resolveGeminiRouting({ scout: 'haiku', refine: 'opus' }, 'flagship'), {
-    scout: 'gemini-3.8-flash',
+    scout: 'gemini-4-hydrogen',
     refine: 'gemini-4-neon',
   })
 
-  assert.equal(thinkingLevelFor('scout:A', null, 'gemini-3.8-flash'), 'LOW')
-  assert.equal(thinkingLevelFor('verify:1/2', null, 'gemini-3.8-flash'), 'MEDIUM')
+  assert.equal(thinkingLevelFor('scout:A', null, 'gemini-4-hydrogen'), 'LOW')
+  assert.equal(thinkingLevelFor('verify:1/2', null, 'gemini-4-hydrogen'), 'MEDIUM')
   assert.equal(thinkingLevelFor('refine:A', null, 'gemini-4-hydrogen'), 'HIGH')
   assert.equal(thinkingLevelFor('refine:A', 'xhigh', 'gemini-4-neon'), 'XHIGH')
   assert.equal(thinkingLevelFor('refine:A', 'high', 'gemini-2.5-pro'), null, '2.5 models skip thinkingLevel')
@@ -107,7 +112,7 @@ test('parseGeminiCachedTokens and usageMetadata accounting track input, output+t
   assert.equal(u.output, 400, 'candidates + thoughts')
   assert.equal(u.thoughts, 100)
   assert.equal(u.cacheRead, 800)
-  assert.equal(u.byModel['gemini-3.8-flash'].cacheRead, 800)
+  assert.equal(u.byModel['gemini-4-hydrogen'].cacheRead, 800)
 
   // Verify request shape: systemInstruction + native JSON Schema + LOW thinking
   const req = client.calls[0]
@@ -253,6 +258,69 @@ test('Gemini transcribeMedia reads inline audio/PDF and counts usage', async () 
   assert.equal(engine.usage().agents, 1)
 })
 
+test('Gemini Transcribe 1 formats diarized word_info, extracts vocabulary, cleans up uploads, and falls back >15m', async () => {
+  assert.equal(formatTranscribeOffset('0.100s'), '00:00')
+  assert.equal(formatTranscribeOffset('65.400s'), '01:05')
+  assert.equal(formatTranscribeOffset('3665.2s'), '01:01:05')
+  assert.deepEqual(
+    extractCustomVocabulary({ topic: '云洲仪器', background: '受访者谈「图雅精密」与 SaaS 平台', customVocabulary: ['云洲仪器', 'KFrame'] }),
+    ['云洲仪器', 'KFrame', '图雅精密', 'SaaS'],
+  )
+  assert.equal(
+    formatTranscribeInteraction({
+      steps: [{
+        content: [{
+          annotations: [
+            { type: 'word_info', text: '我们', speaker: 'spk:0', start_offset: '1.2s' },
+            { type: 'word_info', text: '试过', speaker: 'spk:0', start_offset: '1.6s' },
+            { type: 'word_info', text: 'GPT-4', speaker: 'spk:0', start_offset: '2.0s' },
+            { type: 'word_info', text: 'Model', speaker: 'spk:0', start_offset: '2.5s' },
+            { type: 'word_info', text: '效果', speaker: 'spk:1', start_offset: '65.0s' },
+            { type: 'word_info', text: '不错。', speaker: 'spk:1', start_offset: '65.4s' },
+          ],
+        }],
+      }],
+    }),
+    '说话人 1 00:01\n我们试过GPT-4 Model\n\n说话人 2 01:05\n效果不错。',
+  )
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-transcribe1-'))
+  const audioPath = path.join(dir, 'interview.mp3')
+  fs.writeFileSync(audioPath, Buffer.from('fake-mp3'))
+
+  const interactionCalls = []
+  let deletedName = null
+  const logs = []
+  const client = {
+    models: { generateContent: async () => { throw new Error('generateContent must not run when interactions API is available') } },
+    files: {
+      upload: async () => ({ name: 'files/abc', uri: 'https://files.example/abc', mimeType: 'audio/mpeg', state: 'ACTIVE' }),
+      delete: async ({ name }) => { deletedName = name },
+    },
+    interactions: {
+      create: async (params) => {
+        interactionCalls.push(params)
+        if (interactionCalls.length === 1) throw new Error('Speaker diarization exceeds 15 minutes limit')
+        return {
+          output_text: '纯逐字长音频转写正文。',
+          usage: { total_input_tokens: 10000, total_output_tokens: 1000 },
+        }
+      },
+    },
+  }
+  const engine = makeGeminiEngine({ client, concurrency: 1, onLog: (m) => logs.push(m) })
+  const md = await engine.transcribeMedia(audioPath, { topic: '启明光学', background: '聊 SaaS 业务' })
+  assert.equal(md, '纯逐字长音频转写正文。')
+  assert.equal(interactionCalls.length, 2)
+  assert.equal(interactionCalls[0].model, GEMINI_TRANSCRIBE_MODEL)
+  assert.equal(interactionCalls[0].generation_config.transcription_config.mode.diarization_mode, 'speaker')
+  assert.deepEqual(interactionCalls[0].generation_config.transcription_config.custom_vocabulary, ['启明光学', 'SaaS'])
+  assert.equal(interactionCalls[1].generation_config.transcription_config.mode.diarization_mode, undefined)
+  assert.equal(deletedName, 'files/abc')
+  assert.ok(logs.some((l) => l.includes('15 分钟')))
+  assert.equal(engine.usage().byModel['gemini-transcribe-1'].input, 10000)
+})
+
 test('selectEngine & resolveProvider cleanly select Gemini or DeepSeek, and runlog prices Gemini accurately', () => {
   assert.equal(resolveProvider({ env: { GEMINI_API_KEY: 'g' } }), 'gemini')
   assert.equal(resolveProvider({ env: { DEEPSEEK_API_KEY: 'd', GEMINI_API_KEY: 'g' } }), 'deepseek', 'existing DeepSeek default stays backward compatible')
@@ -264,11 +332,13 @@ test('selectEngine & resolveProvider cleanly select Gemini or DeepSeek, and runl
   assert.equal(sel.info.nativeSearch, true)
   assert.deepEqual(sel.engine.refineBudget('opus'), { model: 'gemini-4-neon', budget: 24000 })
 
-  // Exact per-model cost calculation with 90% cache discount:
-  // 3.8-flash: fresh=2000*0.75 + cache=8000*0.075 + out=1000*3.75 = 1500+600+3750 = 5850 / 1e6 = 0.00585
-  // 4-hydrogen: fresh=1000*1.50 + cache=9000*0.15 + out=2000*7.50 = 1500+1350+15000 = 17850 / 1e6 = 0.01785
-  // total = 0.0237
-  const cost = estimateCost('gemini', null, {
+  // Gemini 4 cache read is 5% ($0.075 for hydrogen); 3.8-flash standard (post-2027-01-01) is $1.50/$0.15/$7.50,
+  // while pre-2027-01-01 promo is $0.75/$0.075/$3.75.
+  // Post-2027-01-01 (default base):
+  //   3.8-flash: fresh=2000*1.50 + cache=8000*0.15 + out=1000*7.50 = 3000+1200+7500 = 11700 / 1e6 = 0.0117
+  //   4-hydrogen: fresh=1000*1.50 + cache=9000*0.075 + out=2000*7.50 = 1500+675+15000 = 17175 / 1e6 = 0.017175
+  //   total = 0.028875
+  const usageSample = {
     input: 20000,
     output: 3000,
     cacheRead: 17000,
@@ -276,17 +346,37 @@ test('selectEngine & resolveProvider cleanly select Gemini or DeepSeek, and runl
       'gemini-3.8-flash': { input: 10000, output: 1000, cacheRead: 8000 },
       'gemini-4-hydrogen': { input: 10000, output: 2000, cacheRead: 9000 },
     },
-  })
-  assert.deepEqual(cost, { value: 0.0237, currency: 'USD', note: null })
+  }
+  assert.deepEqual(estimateCost('gemini', null, usageSample), { value: 0.028875, currency: 'USD', note: null })
+  // Pre-2027-01-01 promo for 3.8-flash: (2000*0.75 + 8000*0.075 + 1000*3.75) = 5850 → 0.00585 + 0.017175 = 0.023025
+  assert.deepEqual(
+    estimateCost('gemini', null, usageSample, { at: '2026-12-18T00:00:00Z' }),
+    { value: 0.023025, currency: 'USD', note: null },
+  )
+  // Gemini 4 cacheWrite 1.25× starting 2027-01-12:
+  //   fresh=1000*1.50 + cacheRead=0 + out=1000*7.50 + cacheWrite=2000*1.50*1.25 = 1500+7500+3750 = 12750 / 1e6 = 0.01275
+  assert.deepEqual(
+    estimateCost('gemini', null, { byModel: { 'gemini-4-hydrogen': { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 2000 } } }, { at: '2027-01-15T00:00:00Z' }),
+    { value: 0.01275, currency: 'USD', note: null },
+  )
+  // gemini-transcribe-1 pricing: 100k*1.25 + 10k*7.50 = 200000 / 1e6 = 0.2
+  assert.deepEqual(
+    estimateCost('gemini', null, { byModel: { 'gemini-transcribe-1': { input: 100000, output: 10000, cacheRead: 0 } } }),
+    { value: 0.2, currency: 'USD', note: null },
+  )
 
   const entry = buildRunLogEntry({
     provider: 'gemini',
-    models: { haiku: 'gemini-3.8-flash', opus: 'gemini-4-hydrogen' },
-    result: { usage: { input: 10000, output: 1000, cacheRead: 8000, byModel: { 'gemini-3.8-flash': { input: 10000, output: 1000, cacheRead: 8000 } } } },
+    models: { haiku: 'gemini-4-hydrogen', opus: 'gemini-4-hydrogen' },
+    result: {
+      startedAt: '2026-12-18T00:00:00Z',
+      usage: { input: 10000, output: 1000, cacheRead: 8000, byModel: { 'gemini-4-hydrogen': { input: 10000, output: 1000, cacheRead: 8000 } } },
+    },
     searchProvider: 'google-grounding',
     groundingTelemetry: { webSearchQueries: 5 },
   })
   assert.equal(entry.searchProvider, 'google-grounding')
-  assert.match(entry.searchEstCost.note, /5 queries/)
-  assert.equal(entry.estCost.value, 0.00585)
+  assert.match(entry.searchEstCost.note, /5 queries.*5,000 free\/mo.*\$14 \/ 1,000/)
+  // fresh=2000*1.50 + cache=8000*0.075 + out=1000*7.50 = 3000+600+7500 = 11100 / 1e6 = 0.0111
+  assert.equal(entry.estCost.value, 0.0111)
 })

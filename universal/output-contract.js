@@ -6,8 +6,9 @@ import {
 } from '../scripts/speaker-resolver.js'
 
 export const TURN_CONTRACT_HEADER = '<!-- LRB_TURN_CONTRACT v2 -->'
-const OUTPUT_OPEN_RE = /^<!-- LRB_OUTPUT_BLOCK sources=(T\d{6}(?:,T\d{6})*) disposition=(keep|merge|split|fold_noise) -->$/u
+const OUTPUT_OPEN_RE = /^<!--\s*LRB_OUTPUT_BLOCK\s+sources=(T\d{6}(?:,T\d{6})*)\s+disposition=(keep|merge|split|fold_noise)\s*-->$/u
 const OUTPUT_CLOSE = '<!-- /LRB_OUTPUT_BLOCK -->'
+const OUTPUT_CLOSE_RE = /^<!--\s*\/LRB_OUTPUT_BLOCK\s*-->$/u
 const SOURCE_META_RE = /^<!-- LRB_SOURCE_REFS [^>]+ -->$/u
 const DISPOSITIONS = new Set(['keep', 'merge', 'split', 'fold_noise'])
 
@@ -458,7 +459,7 @@ export function validateOutputBlockEnvelope(text, contractOrRecords = []) {
     const trimmed = line.trim()
 
     if (current) {
-      if (trimmed === OUTPUT_CLOSE) {
+      if (OUTPUT_CLOSE_RE.test(trimmed)) {
         const firstSource = recordById.get(current.sourceTurnIds[0])
         const body = normalizeKnownSpeakerPrefix(
           trimBlankEdges(current.body).join('\n'),

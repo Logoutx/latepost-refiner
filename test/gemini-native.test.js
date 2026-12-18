@@ -49,7 +49,9 @@ test('gemini-native end-to-end deterministic workflow with SRT normalization, co
   assert.equal(prep.prompts.length, 1)
   assert.equal(prep.prompts[0].stage, 'scout')
   assert.equal(prep.prompts[0].model, GEMINI_NATIVE_MODEL_PROFILE.scout.model)
+  assert.equal(prep.prompts[0].model, 'gemini-4-hydrogen')
   assert.equal(prep.prompts[0].antigravity_model, 'flash')
+  assert.equal(GEMINI_NATIVE_MODEL_PROFILE.timeline.antigravity_model, 'inherit')
 
   const normArgs = JSON.parse(fs.readFileSync(prep.argsPath, 'utf8'))
   assert.equal(normArgs.files[0].sourceKind, 'srt')
@@ -119,7 +121,7 @@ test('gemini-native end-to-end deterministic workflow with SRT normalization, co
   assert.equal(deliv.bodyGate.status, 'ok')
   assert.equal(deliv.prompts.length, 1)
   assert.equal(deliv.prompts[0].stage, 'summary')
-  assert.equal(deliv.prompts[0].antigravity_model, 'pro')
+  assert.equal(deliv.prompts[0].antigravity_model, 'flash')
 
   const summaryPath = path.join(outDir, '云洲仪器访谈总结.md')
   fs.writeFileSync(summaryPath, '# 云洲仪器访谈总结\n\n- 研发团队 80 人【访谈】，营收 1.5 亿元【访谈】。\n', 'utf8')
